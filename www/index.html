@@ -1,0 +1,1770 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NNSD Dashboard</title>
+<style>
+/* ── Reset & base ─────────────────────────────────────── */
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+:root {
+  --bg:       #0d1117;
+  --card:     #161b22;
+  --border:   #30363d;
+  --text:     #e6edf3;
+  --muted:    #8b949e;
+  --blue:     #388bfd;
+  --green:    #3fb950;
+  --red:      #f85149;
+  --orange:   #d29922;
+  --purple:   #bc8cff;
+  --font: 'Segoe UI', system-ui, sans-serif;
+  --mono: 'Consolas', 'Cascadia Code', monospace;
+}
+body { background: var(--bg); color: var(--text); font-family: var(--font); font-size: 14px; min-height: 100vh; }
+a { color: var(--blue); text-decoration: none; }
+button { cursor: pointer; font-family: var(--font); font-size: 13px; border: 1px solid var(--border); border-radius: 6px; padding: 5px 12px; background: var(--card); color: var(--text); transition: background .15s, border-color .15s; }
+button:hover { background: #21262d; border-color: #8b949e; }
+button.primary { background: var(--blue); color: #fff; border-color: var(--blue); font-weight: 600; }
+button.primary:hover { background: #1f6feb; }
+button.danger  { background: transparent; color: var(--red);    border-color: var(--red); }
+button.danger:hover  { background: rgba(248,81,73,.15); }
+button.success { background: transparent; color: var(--green);  border-color: var(--green); }
+button.success:hover { background: rgba(63,185,80,.15); }
+button.sm { padding: 3px 8px; font-size: 12px; }
+input, select, textarea {
+  background: var(--bg); color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 6px 10px; font-family: var(--mono); font-size: 13px;
+  width: 100%; outline: none; transition: border-color .15s;
+}
+input:focus, select:focus { border-color: var(--blue); }
+input[type=checkbox] { width: auto; cursor: pointer; accent-color: var(--blue); }
+label { color: var(--muted); font-size: 12px; display: block; margin-bottom: 3px; }
+select option { background: var(--card); }
+
+/* ── Layout ───────────────────────────────────────────── */
+#header {
+  display: flex; align-items: center; gap: 12px;
+  padding: 12px 20px; border-bottom: 1px solid var(--border);
+  background: var(--card);
+}
+#header h1 { font-size: 16px; font-weight: 600; flex: 1; }
+#status-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
+#status-dot.ok  { background: var(--green); }
+#status-dot.err { background: var(--red); }
+
+#main {
+  display: grid;
+  grid-template-columns: 380px 1fr;
+  grid-template-rows: auto;
+  gap: 0;
+  height: calc(100vh - 45px - 260px);
+  min-height: 320px;
+}
+
+/* ── Cards ────────────────────────────────────────────── */
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.card-header {
+  display: flex; align-items: center; gap: 8px;
+  padding: 10px 14px; border-bottom: 1px solid var(--border);
+  font-weight: 600; font-size: 13px;
+}
+.card-header .badge {
+  background: var(--border); color: var(--muted); border-radius: 10px;
+  padding: 1px 7px; font-size: 11px; font-weight: 400;
+}
+.card-header .spacer { flex: 1; }
+
+/* ── Left column ──────────────────────────────────────── */
+#left { display: flex; flex-direction: column; gap: 10px; padding: 10px; overflow-y: auto; }
+
+/* ── Tables ───────────────────────────────────────────── */
+.tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
+.tbl th { color: var(--muted); text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); font-weight: 500; white-space: nowrap; }
+.tbl td { padding: 6px 8px; border-bottom: 1px solid #21262d; vertical-align: middle; }
+.tbl tr:last-child td { border-bottom: none; }
+.tbl tr:hover td { background: #21262d; }
+.score-good { color: var(--green); }
+.score-bad  { color: var(--red); }
+.score-mid  { color: var(--orange); }
+.tag-gpu { background: rgba(188,140,255,.15); color: var(--purple); border-radius: 4px; padding: 1px 5px; font-size: 11px; }
+.tag-offline { color: var(--muted); font-style: italic; }
+
+/* ── Right column: action forms ───────────────────────── */
+#right { display: flex; flex-direction: column; padding: 10px; overflow-y: auto; }
+#op-tabs { display: flex; gap: 4px; margin-bottom: 10px; }
+#op-tabs .tab { border-radius: 6px; background: transparent; border: 1px solid var(--border); color: var(--muted); }
+#op-tabs .tab.active { background: var(--blue); color: #fff; border-color: var(--blue); }
+
+.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 14px; }
+.form-grid .full { grid-column: 1 / -1; }
+.field { display: flex; flex-direction: column; }
+.check-row { display: flex; align-items: center; gap: 6px; margin-top: 2px; }
+.check-row label { margin: 0; color: var(--text); font-size: 13px; }
+.section-title { color: var(--muted); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; grid-column: 1/-1; margin-top: 6px; }
+
+#launch-row { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
+#launch-msg  { font-size: 12px; flex: 1; }
+#launch-msg.ok  { color: var(--green); }
+#launch-msg.err { color: var(--red); }
+
+/* ── Live feed ────────────────────────────────────────── */
+#feed-section { border-top: 1px solid var(--border); height: 260px; display: flex; flex-direction: column; }
+#feed-header  { display: flex; align-items: center; gap: 4px; padding: 6px 10px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+#feed-header span { font-size: 13px; font-weight: 600; margin-right: 6px; }
+#feed-tabs    { display: flex; gap: 4px; flex-wrap: wrap; }
+.feed-tab { border-radius: 5px; padding: 3px 10px; font-size: 12px; background: transparent; border: 1px solid var(--border); color: var(--muted); }
+.feed-tab.active   { background: var(--blue); border-color: var(--blue); color: #fff; }
+.feed-tab.finished { border-color: var(--green); color: var(--green); }
+.feed-tab.error    { border-color: var(--red);   color: var(--red);   }
+.feed-tab .x { margin-left: 5px; opacity: .6; }
+.feed-tab .x:hover { opacity: 1; }
+
+#feed-body { display: flex; flex: 1; overflow: hidden; }
+#feed-log  { flex: 1; overflow-y: auto; padding: 6px 10px; font-family: var(--mono); font-size: 12px; line-height: 1.6; }
+#feed-chart-wrap { width: 340px; flex-shrink: 0; padding: 6px; border-left: 1px solid var(--border); }
+#feed-chart { width: 100%; height: 100%; }
+#feed-empty { display: flex; align-items: center; justify-content: center; flex: 1; color: var(--muted); font-size: 13px; }
+
+.log-stats    { color: var(--blue); }
+.log-finished { color: var(--green); font-weight: 600; }
+.log-error    { color: var(--red); }
+
+/* ── Misc ─────────────────────────────────────────────── */
+.empty-msg { color: var(--muted); padding: 12px; font-size: 12px; text-align: center; }
+
+/* ── Help buttons & popup ─────────────────────────────────── */
+.help-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 14px; height: 14px; border-radius: 50%;
+  border: 1px solid var(--muted); color: var(--muted);
+  font-size: 9px; font-weight: 700; padding: 0; background: transparent;
+  cursor: pointer; vertical-align: middle; line-height: 1; flex-shrink: 0;
+}
+.help-btn:hover { border-color: var(--blue); color: var(--blue); background: rgba(56,139,253,.1); }
+#help-popup {
+  position: fixed; z-index: 9999;
+  background: #1c2128; border: 1px solid var(--border); border-radius: 8px;
+  padding: 10px 12px; max-width: 280px; font-size: 12px;
+  color: var(--text); box-shadow: 0 4px 16px rgba(0,0,0,.5);
+  line-height: 1.55; display: none;
+}
+#help-popup.visible { display: block; }
+
+/* ── File picker modal ────────────────────────────────── */
+#fp-backdrop {
+  display: none; position: fixed; inset: 0;
+  background: rgba(0,0,0,.6); z-index: 2000;
+  align-items: center; justify-content: center;
+}
+#fp-backdrop.open { display: flex; }
+#fp-modal {
+  background: #161b22; border: 1px solid var(--border); border-radius: 8px;
+  width: 480px; max-width: 96vw; max-height: 70vh;
+  display: flex; flex-direction: column; overflow: hidden;
+}
+#fp-header {
+  display: flex; align-items: center; gap: 8px;
+  padding: 10px 14px; border-bottom: 1px solid var(--border);
+  font-size: 13px; font-weight: 600;
+}
+#fp-path { font-size: 11px; color: var(--muted); font-family: var(--mono); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#fp-list { overflow-y: auto; flex: 1; padding: 6px 0; }
+.fp-item {
+  display: flex; align-items: center; gap: 8px;
+  padding: 5px 14px; cursor: pointer; font-size: 12px;
+}
+.fp-item:hover { background: rgba(255,255,255,.05); }
+.fp-item.dir  { color: var(--blue); }
+.fp-item.file { color: var(--text); }
+.fp-icon { width: 14px; text-align: center; flex-shrink: 0; font-size: 11px; }
+#fp-footer { display: flex; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--border); }
+#fp-selected { flex: 1; font-size: 11px; font-family: var(--mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; align-self: center; }
+
+/* ── Analysis panel ───────────────────────────────────── */
+#analysis-panel {
+  grid-column: 1 / -1; border: 1px solid var(--border); border-radius: 6px;
+  padding: 10px 12px; background: #0d1117; display: none;
+}
+#analysis-panel.visible { display: block; }
+.analysis-title { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 8px; display: flex; align-items: center; gap: 8px; }
+.analysis-row { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 8px; }
+.analysis-stat { font-size: 12px; }
+.analysis-stat .val { font-weight: 600; color: var(--text); }
+.analysis-stat .lbl { color: var(--muted); }
+.conflict-warn { color: var(--red); font-size: 12px; font-weight: 600; padding: 4px 0; }
+.conflict-ok   { color: var(--green); font-size: 12px; }
+.class-bar-wrap { display: flex; flex-direction: column; gap: 4px; }
+.class-bar-row  { display: flex; align-items: center; gap: 6px; font-size: 11px; }
+.class-bar-row .label { width: 50px; color: var(--muted); text-align: right; }
+.class-bar-outer { flex: 1; background: var(--border); border-radius: 3px; height: 10px; }
+.class-bar-inner { height: 100%; border-radius: 3px; background: var(--blue); }
+.class-bar-pct   { width: 40px; color: var(--muted); }
+
+/* ── Preprocessing section ────────────────────────────── */
+#preprocess-section {
+  grid-column: 1 / -1; border: 1px solid var(--border); border-radius: 6px;
+  overflow: hidden;
+}
+.preprocess-header {
+  display: flex; align-items: center; gap: 8px; padding: 7px 12px;
+  background: var(--card); cursor: pointer; font-size: 12px; font-weight: 600;
+  border-bottom: 1px solid transparent; user-select: none;
+}
+.preprocess-header:hover { background: #21262d; }
+.preprocess-header.open  { border-bottom-color: var(--border); }
+.preprocess-body { display: none; padding: 10px 12px; }
+.preprocess-body.open { display: block; }
+.preprocess-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 14px; }
+.preprocess-info { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+/* ── Confusion matrix ─────────────────────────────────── */
+.confusion-wrap { margin-top: 6px; font-size: 11px; }
+.confusion-grid { display: grid; grid-template-columns: auto auto auto; gap: 2px; width: max-content; margin: 4px 0; }
+.confusion-cell { padding: 4px 8px; border-radius: 4px; text-align: center; min-width: 50px; }
+.cf-tp { background: rgba(63,185,80,.25); color: var(--green); }
+.cf-tn { background: rgba(63,185,80,.15); color: var(--green); }
+.cf-fp { background: rgba(248,81,73,.2);  color: var(--red); }
+.cf-fn { background: rgba(248,81,73,.2);  color: var(--red); }
+.cf-hd { color: var(--muted); background: transparent; font-weight: 600; }
+.cf-metric { display: inline-block; margin-right: 12px; }
+.cf-metric .mv { font-weight: 600; }
+
+/* ── History panel ────────────────────────────────────── */
+#form-history { display: none; }
+.history-tbl td { font-size: 11px; }
+.hist-success { color: var(--green); }
+.hist-fail    { color: var(--red); }
+.badge-sm { background: var(--border); border-radius: 10px; padding: 1px 6px; font-size: 11px; }
+
+/* ── Search form ──────────────────────────────────────── */
+#form-search { display: none; }
+.sr-trial-best td { background: rgba(63,185,80,.08) !important; }
+#sr-best { margin-top: 8px; font-size: 12px; min-height: 18px; }
+</style>
+</head>
+<body>
+
+<!-- ── Header ──────────────────────────────────────────────── -->
+<div id="header">
+  <h1>⬡ NNSD Dashboard</h1>
+  <span id="status-text" style="color:var(--muted);font-size:12px"></span>
+  <div id="status-dot"></div>
+  <input type="password" id="api-key-input" placeholder="API key (leave blank for open mode)"
+         style="width:240px;font-size:12px;padding:4px 8px"
+         oninput="saveApiKey()" value="">
+  <button onclick="refreshAll()">↻ Refresh</button>
+</div>
+
+<!-- ── Main grid ──────────────────────────────────────────── -->
+<div id="main">
+
+  <!-- Left: servers + networks -->
+  <div id="left">
+
+    <!-- Servers -->
+    <div class="card">
+      <div class="card-header">
+        Servers
+        <span class="badge" id="srv-count">0</span>
+        <span class="spacer"></span>
+        <button class="sm" onclick="refreshServers()">↻</button>
+      </div>
+      <div style="overflow-x:auto">
+        <table class="tbl" id="srv-table">
+          <thead><tr>
+            <th>Host</th><th>Load</th><th>CPUs</th><th>Active</th>
+            <th>GPU</th><th>VRAM</th><th>Util</th><th>Score</th><th></th>
+          </tr></thead>
+          <tbody id="srv-body"><tr><td colspan="9" class="empty-msg">Loading…</td></tr></tbody>
+        </table>
+      </div>
+      <div style="padding:8px 10px;display:flex;gap:6px;border-top:1px solid var(--border)">
+        <input type="text" id="srv-add-host" placeholder="host to register (e.g. 192.168.1.200)"
+               style="flex:1;font-size:12px;padding:3px 8px">
+        <button class="sm success" onclick="registerServer()">+ Register</button>
+      </div>
+    </div>
+
+    <!-- Networks -->
+    <div class="card">
+      <div class="card-header">
+        Active Networks
+        <span class="badge" id="net-count">0</span>
+        <span class="spacer"></span>
+        <button class="sm" onclick="refreshNetworks()">↻</button>
+      </div>
+      <table class="tbl" id="net-table">
+        <thead><tr>
+          <th>NetID</th><th>Server</th><th>Watchers</th><th></th>
+        </tr></thead>
+        <tbody id="net-body"><tr><td colspan="4" class="empty-msg">None</td></tr></tbody>
+      </table>
+    </div>
+
+  </div><!-- /left -->
+
+  <!-- Right: operation forms -->
+  <div id="right">
+
+    <div id="op-tabs">
+      <button class="tab active" onclick="switchOp('train')">Train</button>
+      <button class="tab" onclick="switchOp('retrain')">Retrain</button>
+      <button class="tab" onclick="switchOp('test')">Test</button>
+      <button class="tab" onclick="switchOp('run')">Run</button>
+      <button class="tab" onclick="switchOp('history')" id="tab-history">History <span class="badge" id="hist-badge">0</span></button>
+      <button class="tab" onclick="switchOp('search')">Search</button>
+    </div>
+
+    <!-- Train / Retrain form -->
+    <div id="form-train" class="form-grid">
+      <div class="field">
+        <label>Net ID <span style="color:var(--muted);font-size:11px">(0 = auto-assign)</span></label>
+        <input type="number" id="t-netID" value="0" min="0">
+      </div>
+      <div class="field">
+        <label>Neurons (comma-separated layers)</label>
+        <input type="text" id="t-neurons" value="2048,512,128,32,2" placeholder="2048,512,128,32,2">
+      </div>
+      <div class="field full">
+        <label>Input file</label>
+        <div style="display:flex;gap:6px;align-items:center">
+          <input type="text" id="t-infile" value="/tox21/tox21_ahr_train_balanced.csv" style="flex:1" oninput="autoNameFiles()">
+          <button class="sm" onclick="fpOpen('t-infile')" title="Browse server files">Browse</button>
+          <button class="sm" id="analyze-btn" onclick="analyzeDataset()" title="Analyze dataset: class balance, conflicts, constant features">Analyze</button>
+        </div>
+      </div>
+
+      <!-- Analysis results panel (shown after Analyze is clicked) -->
+      <div id="analysis-panel">
+        <div class="analysis-title">
+          <span>Dataset Analysis</span>
+          <span id="analysis-spinner" style="display:none;color:var(--orange)">Analyzing…</span>
+          <span style="flex:1"></span>
+          <button class="sm" onclick="document.getElementById('analysis-panel').classList.remove('visible')">✕</button>
+        </div>
+        <div id="analysis-body"></div>
+      </div>
+      <div class="field full">
+        <label>Validation file <span style="font-weight:400;color:var(--muted)">(optional — run after training to compute confusion matrix)</span></label>
+        <div style="display:flex;gap:6px;align-items:center">
+          <input type="text" id="t-valfile" placeholder="/tox21/tox21_ahr_test.csv" value="" style="flex:1">
+          <button class="sm" onclick="fpOpen('t-valfile')" title="Browse server files">Browse</button>
+        </div>
+      </div>
+      <div class="field">
+        <label>Matrix file (weights)</label>
+        <input type="text" id="t-mtxfile" value="/tox21/ahr_model.mtx">
+      </div>
+      <div class="field">
+        <label>Output file</label>
+        <input type="text" id="t-outfile" value="/tox21/ahr_out.csv">
+      </div>
+      <div class="field">
+        <label>Stats file</label>
+        <input type="text" id="t-stsfile" value="/tox21/ahr_sts.csv">
+      </div>
+
+      <div class="section-title">Training Parameters</div>
+      <div class="field">
+        <label>Learning rate <button class="help-btn" onclick="showHelp('lr',this)">?</button></label>
+        <input type="number" id="t-lr" value="0.001" step="0.0001" min="0">
+      </div>
+      <div class="field">
+        <label>Training tolerance <button class="help-btn" onclick="showHelp('tol',this)">?</button></label>
+        <input type="number" id="t-tol" value="0.1" step="0.01" min="0">
+      </div>
+      <div class="field">
+        <label>Success % target <button class="help-btn" onclick="showHelp('pct',this)">?</button></label>
+        <input type="number" id="t-pct" value="97" step="1" min="0" max="100">
+      </div>
+      <div class="field">
+        <label>Timeout seconds (0 = unlimited) <button class="help-btn" onclick="showHelp('timeout',this)">?</button></label>
+        <input type="number" id="t-timeout" value="0" min="0">
+      </div>
+      <div class="field">
+        <label>Weight decay (L2, 0 = off) <button class="help-btn" onclick="showHelp('wd',this)">?</button></label>
+        <input type="number" id="t-wd" value="0" step="0.0001" min="0">
+      </div>
+      <div class="field">
+        <label>Dropout rate (0 = off, 0.5 = recommended) <button class="help-btn" onclick="showHelp('dropout',this)">?</button></label>
+        <input type="number" id="t-dropout" value="0" step="0.05" min="0" max="0.9">
+      </div>
+      <div class="field">
+        <label>Activation function <button class="help-btn" onclick="showHelp('act',this)">?</button></label>
+        <select id="t-act">
+          <option value="0">Sigmoid</option>
+          <option value="1">Tanh</option>
+          <option value="2">ReLU</option>
+          <option value="3">Leaky ReLU</option>
+        </select>
+      </div>
+
+      <div class="section-title">Optimiser</div>
+      <div class="field check-row full">
+        <input type="checkbox" id="t-adam" onchange="toggleAdam()" checked>
+        <label for="t-adam">Use Adam (uncheck = SGD + momentum)</label>
+        <button class="help-btn" onclick="showHelp('adam',this)">?</button>
+      </div>
+      <div class="field" id="momentum-field">
+        <label>Momentum (SGD) <button class="help-btn" onclick="showHelp('mom',this)">?</button></label>
+        <input type="number" id="t-mom" value="0.9" step="0.01" min="0" max="1">
+      </div>
+      <div id="adam-fields" style="display:none; grid-column:1/-1; display:none">
+        <div class="form-grid">
+          <div class="field">
+            <label>Adam β₁ <button class="help-btn" onclick="showHelp('b1',this)">?</button></label>
+            <input type="number" id="t-b1" value="0.9" step="0.001">
+          </div>
+          <div class="field">
+            <label>Adam β₂ <button class="help-btn" onclick="showHelp('b2',this)">?</button></label>
+            <input type="number" id="t-b2" value="0.999" step="0.0001">
+          </div>
+          <div class="field">
+            <label>Adam ε <button class="help-btn" onclick="showHelp('eps',this)">?</button></label>
+            <input type="number" id="t-eps" value="1e-8" step="1e-9">
+          </div>
+        </div>
+      </div>
+
+      <div class="section-title">Data Options</div>
+      <div class="field check-row">
+        <input type="checkbox" id="t-header">
+        <label for="t-header">Input file has header</label>
+        <button class="help-btn" onclick="showHelp('header',this)">?</button>
+      </div>
+      <div class="field check-row">
+        <input type="checkbox" id="t-gtfirst" checked>
+        <label for="t-gtfirst">Ground truth columns first</label>
+        <button class="help-btn" onclick="showHelp('gtfirst',this)">?</button>
+      </div>
+      <div class="field check-row">
+        <input type="checkbox" id="t-cat" checked>
+        <label for="t-cat">Categorical output (one-hot)</label>
+        <button class="help-btn" onclick="showHelp('cat',this)">?</button>
+      </div>
+
+      <!-- Preprocessing section -->
+      <div id="preprocess-section">
+        <div class="preprocess-header" onclick="togglePreprocess()">
+          <span id="preprocess-arrow">▶</span>
+          <span>Preprocessing</span>
+          <span id="preprocess-badge" style="color:var(--muted);font-size:11px;font-weight:400"></span>
+        </div>
+        <div class="preprocess-body" id="preprocess-body">
+          <div class="preprocess-grid">
+            <div class="field check-row" style="grid-column:1/-1">
+              <input type="checkbox" id="pp-rebalance">
+              <label for="pp-rebalance">Rebalance classes (oversample minority)</label>
+              <button class="help-btn" onclick="showHelp('rebal',this)">?</button>
+            </div>
+            <div class="field check-row" style="grid-column:1/-1">
+              <input type="checkbox" id="pp-noconst">
+              <label for="pp-noconst">Remove constant/zero-variance features</label>
+              <button class="help-btn" onclick="showHelp('noconst',this)">?</button>
+            </div>
+            <div class="field">
+              <label>PCA components (0 = off) <button class="help-btn" onclick="showHelp('pca',this)">?</button></label>
+              <input type="number" id="pp-pca" value="0" min="0" step="1">
+              <div class="preprocess-info">Projects inputs to top-N principal components before training</div>
+            </div>
+            <div class="field">
+              <label>Validation split % (0 = off) <button class="help-btn" onclick="showHelp('val',this)">?</button></label>
+              <input type="number" id="pp-val" value="0" min="0" max="50" step="1">
+              <div class="preprocess-info">Stratified holdout for automatic confusion matrix after training</div>
+            </div>
+          </div>
+          <div id="pp-status" style="margin-top:6px;font-size:11px;color:var(--muted)"></div>
+        </div>
+      </div>
+    </div><!-- /form-train -->
+
+    <!-- History panel -->
+    <div id="form-history">
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
+        <span style="font-size:13px;font-weight:600">Training History</span>
+        <span style="flex:1"></span>
+        <button class="sm" onclick="refreshHistory()">↻ Refresh</button>
+      </div>
+      <div style="overflow-x:auto">
+        <table class="tbl history-tbl" id="hist-table">
+          <thead><tr>
+            <th>#</th><th>Time</th><th>Net</th><th>Server</th>
+            <th>Infile</th><th>LR</th><th>Passes</th><th>Accuracy</th><th>Confusion</th>
+          </tr></thead>
+          <tbody id="hist-body"><tr><td colspan="9" class="empty-msg">No history yet</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Test form -->
+    <div id="form-test" class="form-grid" style="display:none">
+      <div class="field">
+        <label>Net ID</label>
+        <input type="number" id="ts-netID" value="1" min="1">
+      </div>
+      <div class="field">
+        <label>Testing tolerance <button class="help-btn" onclick="showHelp('tstol',this)">?</button></label>
+        <input type="number" id="ts-tol" value="0.1" step="0.01" min="0">
+      </div>
+      <div class="field full">
+        <label>Input file</label>
+        <input type="text" id="ts-infile" value="/tox21/tox21_ahr_test.csv">
+      </div>
+      <div class="field">
+        <label>Matrix file (weights)</label>
+        <input type="text" id="ts-mtxfile" value="/tox21/ahr_model.mtx">
+      </div>
+      <div class="field">
+        <label>Output file</label>
+        <input type="text" id="ts-outfile" value="/tox21/ahr_test_out.csv">
+      </div>
+      <div class="field full">
+        <label>Failed facts file</label>
+        <input type="text" id="ts-fffile" value="/tox21/ahr_failed.csv">
+      </div>
+      <div class="field check-row">
+        <input type="checkbox" id="ts-header">
+        <label for="ts-header">Input file has header</label>
+        <button class="help-btn" onclick="showHelp('header',this)">?</button>
+      </div>
+      <div class="field check-row">
+        <input type="checkbox" id="ts-gtfirst" checked>
+        <label for="ts-gtfirst">Ground truth columns first</label>
+        <button class="help-btn" onclick="showHelp('gtfirst',this)">?</button>
+      </div>
+      <div class="field check-row">
+        <input type="checkbox" id="ts-cat" checked>
+        <label for="ts-cat">Categorical output</label>
+        <button class="help-btn" onclick="showHelp('cat',this)">?</button>
+      </div>
+      <div class="field check-row">
+        <input type="checkbox" id="ts-lblfirst" checked>
+        <label for="ts-lblfirst">Output label column first</label>
+        <button class="help-btn" onclick="showHelp('lblfirst',this)">?</button>
+      </div>
+    </div><!-- /form-test -->
+
+    <!-- Run form -->
+    <div id="form-run" class="form-grid" style="display:none">
+      <div class="field">
+        <label>Net ID</label>
+        <input type="number" id="r-netID" value="1" min="1">
+      </div>
+      <div class="field"></div>
+      <div class="field full">
+        <label>Input file</label>
+        <input type="text" id="r-infile" value="/tox21/tox21_ahr_test.csv">
+      </div>
+      <div class="field">
+        <label>Matrix file (weights)</label>
+        <input type="text" id="r-mtxfile" value="/tox21/ahr_model.mtx">
+      </div>
+      <div class="field">
+        <label>Output file</label>
+        <input type="text" id="r-outfile" value="/tox21/ahr_run_out.csv">
+      </div>
+      <div class="field check-row">
+        <input type="checkbox" id="r-header" checked>
+        <label for="r-header">Input file has header</label>
+        <button class="help-btn" onclick="showHelp('header',this)">?</button>
+      </div>
+      <div class="field check-row">
+        <input type="checkbox" id="r-cat" checked>
+        <label for="r-cat">Categorical output</label>
+        <button class="help-btn" onclick="showHelp('cat',this)">?</button>
+      </div>
+      <div class="field check-row">
+        <input type="checkbox" id="r-lblfirst" checked>
+        <label for="r-lblfirst">Output label column first</label>
+        <button class="help-btn" onclick="showHelp('lblfirst',this)">?</button>
+      </div>
+    </div><!-- /form-run -->
+
+    <!-- Search form -->
+    <div id="form-search" class="form-grid">
+      <div class="field full">
+        <label>Model name <span style="font-weight:400;color:var(--muted)">(creates or updates a named model)</span></label>
+        <input type="text" id="sr-name" placeholder="e.g. tox21_ahr">
+      </div>
+      <div class="field full">
+        <label>Training file</label>
+        <div style="display:flex;gap:6px;align-items:center">
+          <input type="text" id="sr-infile" placeholder="/tox21/tox21_ahr_train.csv" style="flex:1">
+          <button class="sm" onclick="fpOpen('sr-infile')">Browse</button>
+        </div>
+      </div>
+      <div class="field full">
+        <label>Validation file <span style="font-weight:400;color:var(--muted)">(optional — best trial selected by val accuracy when provided)</span></label>
+        <div style="display:flex;gap:6px;align-items:center">
+          <input type="text" id="sr-valfile" placeholder="/tox21/tox21_ahr_test.csv" style="flex:1">
+          <button class="sm" onclick="fpOpen('sr-valfile')">Browse</button>
+        </div>
+      </div>
+      <div class="field check-row">
+        <input type="checkbox" id="sr-header">
+        <label for="sr-header">Input file has header</label>
+      </div>
+      <div class="field check-row">
+        <input type="checkbox" id="sr-gtfirst" checked>
+        <label for="sr-gtfirst">Ground truth columns first</label>
+      </div>
+      <div class="field check-row">
+        <input type="checkbox" id="sr-cat" checked>
+        <label for="sr-cat">Categorical output (one-hot)</label>
+      </div>
+
+      <!-- Optional constraint overrides -->
+      <div style="grid-column:1/-1;border:1px solid var(--border);border-radius:6px;overflow:hidden">
+        <div class="preprocess-header" onclick="toggleSrOverrides()">
+          <span id="sr-overrides-arrow">▶</span>
+          <span>Constrain search space</span>
+          <span id="sr-overrides-badge" style="color:var(--muted);font-size:11px;font-weight:400;margin-left:6px"></span>
+        </div>
+        <div class="preprocess-body" id="sr-overrides-body">
+          <div class="preprocess-grid">
+            <div class="field">
+              <label>Max trials (1–20)</label>
+              <input type="number" id="sr-maxtrials" value="10" min="1" max="20" oninput="updateSrBadge()">
+            </div>
+            <div class="field">
+              <label>Total timeout budget (seconds, 0 = auto)</label>
+              <input type="number" id="sr-timeout" value="0" min="0" oninput="updateSrBadge()">
+            </div>
+            <div class="field full">
+              <label>Lock architecture — neurons (blank = auto-select)</label>
+              <input type="text" id="sr-neurons" placeholder="e.g. 2048,512,128,32,1" oninput="updateSrBadge()">
+            </div>
+            <div class="field">
+              <label>Lock dropout rate (blank = auto)</label>
+              <input type="text" id="sr-dropout" placeholder="blank = auto" oninput="updateSrBadge()">
+            </div>
+            <div class="field">
+              <label>Lock success % target (blank = auto)</label>
+              <input type="text" id="sr-tsp" placeholder="blank = auto" oninput="updateSrBadge()">
+            </div>
+            <div class="field full">
+              <label>Lock activation function (auto = search Sigmoid, ReLU, LeakyReLU)</label>
+              <select id="sr-act" onchange="updateSrBadge()">
+                <option value="">Auto (try all)</option>
+                <option value="0">Sigmoid</option>
+                <option value="1">Tanh</option>
+                <option value="2">ReLU</option>
+                <option value="3">Leaky ReLU</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Trial results table — populated as search runs -->
+      <div id="sr-results" style="display:none;grid-column:1/-1">
+        <div class="section-title" style="margin-bottom:6px">Trial Results</div>
+        <table class="tbl" id="sr-trial-table">
+          <thead><tr><th>#</th><th>Configuration</th><th>Score</th><th>Status</th></tr></thead>
+          <tbody id="sr-trial-body"></tbody>
+        </table>
+        <div id="sr-best"></div>
+      </div>
+    </div><!-- /form-search -->
+
+    <div id="launch-row">
+      <button class="primary" id="launch-btn" onclick="launch()">▶ Launch</button>
+      <span id="launch-msg"></span>
+    </div>
+
+  </div><!-- /right -->
+</div><!-- /main -->
+
+<!-- ── Live feed ─────────────────────────────────────────── -->
+<div id="feed-section">
+  <div id="feed-header">
+    <span>Live Feed</span>
+    <div id="feed-tabs"></div>
+  </div>
+  <div id="feed-body">
+    <div id="feed-empty">No active subscriptions — launch a training job or click Watch on a network.</div>
+    <div id="feed-log" style="display:none"></div>
+    <div id="feed-chart-wrap" style="display:none">
+      <canvas id="feed-chart"></canvas>
+    </div>
+  </div>
+</div>
+
+<!-- ── File picker modal ──────────────────────────────────────────────── -->
+<div id="fp-backdrop" onclick="if(event.target===this)fpClose()">
+  <div id="fp-modal">
+    <div id="fp-header">
+      <span>Select file</span>
+      <span id="fp-path">/</span>
+      <button class="sm" onclick="fpClose()" style="margin-left:auto">✕</button>
+    </div>
+    <div id="fp-list"></div>
+    <div id="fp-footer">
+      <span id="fp-selected">No file selected</span>
+      <button class="sm" id="fp-ok-btn" onclick="fpConfirm()" disabled>Select</button>
+      <button class="sm" onclick="fpClose()">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<div id="help-popup"></div>
+
+<script>
+// ─── State ────────────────────────────────────────────────────────────────────
+let currentOp  = 'train';
+let activeFeed = null;   // currently shown netID
+
+// feeds: Map<netID, { ws, log:[], mseData:[], pctData:[], state:'active'|'finished'|'error'|'cancelled', server }>
+const feeds = new Map();
+const cancelledNets = new Set();  // netIDs for which a cancel was successfully sent
+
+// ─── API helpers ──────────────────────────────────────────────────────────────
+function getApiKey() {
+  return localStorage.getItem('nnsd_api_key') || '';
+}
+function saveApiKey() {
+  const v = document.getElementById('api-key-input').value;
+  if (v) localStorage.setItem('nnsd_api_key', v);
+  else    localStorage.removeItem('nnsd_api_key');
+  refreshAll();
+}
+function authHeaders() {
+  const key = getApiKey();
+  const h = { 'Content-Type': 'application/json' };
+  if (key) h['Authorization'] = 'Bearer ' + key;
+  return h;
+}
+async function get(path) {
+  const key = getApiKey();
+  const headers = key ? { 'Authorization': 'Bearer ' + key } : {};
+  const r = await fetch(path, { headers });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return r.json();
+}
+async function post(path, body) {
+  const r = await fetch(path, {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify(body)
+  });
+  const j = await r.json().catch(() => ({}));
+  return { ok: r.ok, status: r.status, data: j };
+}
+
+function setStatus(ok, msg) {
+  document.getElementById('status-dot').className  = ok ? 'ok' : 'err';
+  document.getElementById('status-text').textContent = msg;
+}
+
+// ─── Servers ──────────────────────────────────────────────────────────────────
+async function refreshServers() {
+  try {
+    const servers = await get('/api/servers');
+    setStatus(true, 'Connected');
+    document.getElementById('srv-count').textContent = servers.length;
+    const tbody = document.getElementById('srv-body');
+    if (!servers.length) {
+      tbody.innerHTML = '<tr><td colspan="9" class="empty-msg">No servers configured</td></tr>';
+      return;
+    }
+    tbody.innerHTML = servers.map(s => {
+      if (!s.reachable) return `
+        <tr>
+          <td class="tag-offline">${s.host}</td>
+          <td colspan="7" class="tag-offline">unreachable</td>
+          <td><button class="sm" onclick="deregisterServer('${s.host}')" title="Remove from registry">✕</button></td>
+        </tr>`;
+      const sc = s.score;
+      const scoreCls = sc < 0 ? 'score-good' : sc < 0.5 ? 'score-mid' : 'score-bad';
+      const gpuTag = s.gpuCount > 0
+        ? `<span class="tag-gpu">${s.gpuCount}×sm${s.gpuComputeSM}</span>` : '—';
+      const vram = s.gpuCount > 0 ? s.gpuVramFreeMB + ' MB' : '—';
+      const util = s.gpuCount > 0 ? s.gpuUtilPct + '%' : '—';
+      return `
+        <tr>
+          <td style="font-family:var(--mono);font-size:12px">${s.host}</td>
+          <td>${s.loadAvg.toFixed(2)}</td>
+          <td>${s.cpuCount}</td>
+          <td>${s.activeNetworks}</td>
+          <td>${gpuTag}</td>
+          <td>${vram}</td>
+          <td>${util}</td>
+          <td class="${scoreCls}">${sc.toFixed(3)}</td>
+          <td style="white-space:nowrap">
+            <button class="sm danger" onclick="shutdownServer('${s.host}')" title="Shutdown nnsd">⏻</button>
+            <button class="sm" onclick="deregisterServer('${s.host}')" title="Remove from registry" style="margin-left:3px">✕</button>
+          </td>
+        </tr>`;
+    }).join('');
+  } catch(e) {
+    if (e.message.includes('401'))
+      setStatus(false, 'Enter API key');
+    else
+      setStatus(false, 'Offline');
+  }
+}
+
+async function shutdownServer(host) {
+  if (!confirm(`Shutdown nnsd on ${host}?`)) return;
+  const { ok, data } = await post('/api/shutdown', { host });
+  alert(ok ? `Shutdown sent: ${data.status}` : `Error: ${data.error || 'unknown'}`);
+  refreshServers();
+}
+
+async function registerServer() {
+  const host = document.getElementById('srv-add-host').value.trim();
+  if (!host) return;
+  const { ok, data } = await post('/api/servers/register', { host });
+  if (ok) {
+    document.getElementById('srv-add-host').value = '';
+    refreshServers();
+  } else {
+    alert(`Error: ${data.error || 'unknown'}`);
+  }
+}
+
+async function deregisterServer(host) {
+  if (!confirm(`Remove ${host} from the registry?`)) return;
+  const { ok, data } = await post('/api/servers/deregister', { host });
+  if (!ok) alert(`Error: ${data.error || 'unknown'}`);
+  refreshServers();
+}
+
+// ─── Networks ─────────────────────────────────────────────────────────────────
+async function refreshNetworks() {
+  try {
+    const nets = await get('/api/networks');
+    document.getElementById('net-count').textContent = nets.length;
+    const tbody = document.getElementById('net-body');
+    if (!nets.length) {
+      tbody.innerHTML = '<tr><td colspan="4" class="empty-msg">None</td></tr>';
+      return;
+    }
+    tbody.innerHTML = nets.map(n => {
+      const watching   = feeds.has(n.netID);
+      const cancelling = cancelledNets.has(n.netID);
+      return `
+        <tr style="${cancelling ? 'opacity:0.5' : ''}">
+          <td><b>${n.netID}</b></td>
+          <td style="font-family:var(--mono);font-size:11px">${n.server}</td>
+          <td>${n.wsClients}</td>
+          <td>
+            ${cancelling
+              ? `<span style="font-size:11px;color:var(--muted)">Cancelling…</span>`
+              : `<button class="sm ${watching ? 'success' : ''}" onclick="watchNetwork(${n.netID},'${n.server}')">
+                  ${watching ? '● Watching' : 'Watch'}
+                </button>
+                <button class="sm danger" onclick="cancelNetwork(${n.netID})">Cancel</button>
+                <button class="sm" onclick="nudgeNetwork(${n.netID})">Nudge</button>`
+            }
+          </td>
+        </tr>`;
+    }).join('');
+  } catch(e) { /* silently fail */ }
+}
+
+async function cancelNetwork(netID) {
+  if (!confirm(`Cancel network ${netID}?`)) return;
+  const { ok, data } = await post(`/api/cancel/${netID}`, {});
+  // Only mark as cancelling if nnsd acknowledged the network (ccode==0).
+  // If ccode!=0 the network was already gone; m_networks was cleaned up server-side.
+  if (ok && data.ccode === 0) cancelledNets.add(netID);
+  refreshNetworks();
+}
+
+async function nudgeNetwork(netID) {
+  const amt = prompt('Nudge amount:', '0.1');
+  if (amt === null) return;
+  await post(`/api/nudge/${netID}`, { nudgeAmount: parseFloat(amt) });
+}
+
+// ─── WS Subscriptions ─────────────────────────────────────────────────────────
+function watchNetwork(netID, server) {
+  if (feeds.has(netID)) { switchFeed(netID); return; }
+  subscribe(netID, server || '?');
+}
+
+function subscribe(netID, server, label) {
+  // If a finished/error/cancelled feed exists for this ID, replace it.
+  const existing = feeds.get(netID);
+  if (existing) {
+    if (existing.state === 'active') return;  // genuinely still running — don't replace
+    try { existing.ws.close(); } catch (_) {}
+    feeds.delete(netID);
+  }
+  const key = getApiKey();
+  const wsproto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const wsUrl = key
+    ? `${wsproto}//${location.host}/ws/${netID}?key=${encodeURIComponent(key)}`
+    : `${wsproto}//${location.host}/ws/${netID}`;
+  const ws = new WebSocket(wsUrl);
+  const feed = { ws, log: [], mseData: [], pctData: [], state: 'active', server, label: label || null };
+  feeds.set(netID, feed);
+  renderFeedTabs();
+  switchFeed(netID);
+
+  ws.onopen = () => addLog(netID, `Connected to /ws/${netID}`, 'info');
+
+  ws.onmessage = e => {
+    let p;
+    try { p = JSON.parse(e.data); } catch { return; }
+    const f = feeds.get(netID);
+    if (!f) return;
+
+    // ── Hyperparameter search messages ────────────────────────────────────────
+    if (p.type === 'searchTrialStart') {
+      const tbody = document.getElementById('sr-trial-body');
+      if (tbody && !document.getElementById(`sr-trial-${p.trial}`)) {
+        const tr = document.createElement('tr');
+        tr.id = `sr-trial-${p.trial}`;
+        tr.innerHTML = `<td>${p.trial + 1}</td>
+          <td style="font-size:11px;font-family:var(--mono)">${p.label || ''}</td>
+          <td>—</td>
+          <td style="color:var(--orange)">Running…</td>`;
+        tbody.appendChild(tr);
+      }
+      addLog(netID, `▶ Trial ${p.trial + 1}/${p.total}: ${p.label}`, 'stats');
+      return;
+    }
+
+    if (p.type === 'searchProgress') {
+      const row = document.getElementById(`sr-trial-${p.trial}`);
+      if (row) {
+        const scoreStr = p.success ? p.score.toFixed(2) + '%' : '—';
+        row.cells[2].textContent = scoreStr;
+        row.cells[3].innerHTML   = p.success
+          ? `<span style="color:var(--green)">✓ ${scoreStr}</span>`
+          : `<span style="color:var(--red)">✗ failed</span>`;
+        document.querySelectorAll('#sr-trial-table tbody tr').forEach(r => r.classList.remove('sr-trial-best'));
+        const bestRow = document.getElementById(`sr-trial-${p.bestTrial}`);
+        if (bestRow) bestRow.classList.add('sr-trial-best');
+      }
+      const bestEl = document.getElementById('sr-best');
+      if (bestEl && p.bestTrial >= 0)
+        bestEl.innerHTML = `<span style="color:var(--muted)">Best so far:</span> trial ${p.bestTrial + 1} — <b style="color:var(--green)">${p.bestScore.toFixed(2)}%</b>`;
+      const msg = `Trial ${p.trial + 1}/${p.total} `
+        + (p.success ? `✓ ${p.score.toFixed(2)}%` : '✗ failed')
+        + ` — best: trial ${p.bestTrial + 1} (${p.bestScore.toFixed(2)}%)`;
+      addLog(netID, msg, p.success ? 'stats' : 'error');
+      return;
+    }
+
+    if (p.type === 'searchComplete') {
+      const bestEl = document.getElementById('sr-best');
+      const actNames = ['Sigmoid', 'Tanh', 'ReLU', 'Leaky ReLU'];
+      if (p.bestTrial >= 0) {
+        const summary = `arch [${p.bestNeurons.join(',')}]  dropout ${p.bestDropout}`
+          + `  activation ${actNames[p.bestActivation] || p.bestActivation}`
+          + `  target ${p.bestTarget}%  score ${p.bestScore.toFixed(2)}%`;
+        if (bestEl) bestEl.innerHTML = `<b style="color:var(--green)">✓ Search complete — trial ${p.bestTrial + 1} wins: ${summary}</b>`;
+        addLog(netID, `✓ Search complete (${p.trials} trials) — winner: trial ${p.bestTrial + 1}  ${summary}`, 'finished');
+      } else {
+        if (bestEl) bestEl.innerHTML = `<b style="color:var(--red)">✗ Search complete — all ${p.trials} trials failed</b>`;
+        addLog(netID, `✗ Search complete — all ${p.trials} trials failed`, 'error');
+      }
+      const f = feeds.get(netID);
+      if (f) f.state = p.bestTrial >= 0 ? 'finished' : 'error';
+      renderFeedTabs();
+      refreshNetworks();
+      refreshHistory();
+      return;
+    }
+
+    // Custom message from nnsd_client (not a Packet)
+    if (p.type === 'validationStats') {
+      let msg = `Validation — ${p.valRows} rows`;
+      if (p.mae      != null && p.mae  !== 0) msg += `  MAE=${p.mae.toFixed(4)}`;
+      if (p.rmse     != null && p.rmse !== 0) msg += `  RMSE=${p.rmse.toFixed(4)}`;
+      if (p.r2       != null)                 msg += `  R²=${p.r2.toFixed(4)}`;
+      if (p.spearman != null)                 msg += `  ρ=${p.spearman.toFixed(4)}`;
+      if (p.mae == null || p.mae === 0)       msg += `  correct=${p.correct.toFixed(2)}%`;
+      addLog(netID, msg, 'finished');
+      refreshHistory();
+      return;
+    }
+
+    if (p.type === 'confusionMatrix') {
+      const cm = p.confusion;
+      const html = `<div class="confusion-wrap">
+        <b style="font-size:12px">Validation Confusion Matrix</b> (${p.valRows} rows)<br>
+        <div class="confusion-grid" style="margin-top:6px">
+          <div class="confusion-cell cf-hd"></div>
+          <div class="confusion-cell cf-hd">Pred 0</div>
+          <div class="confusion-cell cf-hd">Pred 1</div>
+          <div class="confusion-cell cf-hd">Actual 0</div>
+          <div class="confusion-cell cf-tn">TN ${cm.tn}</div>
+          <div class="confusion-cell cf-fp">FP ${cm.fp}</div>
+          <div class="confusion-cell cf-hd">Actual 1</div>
+          <div class="confusion-cell cf-fn">FN ${cm.fn}</div>
+          <div class="confusion-cell cf-tp">TP ${cm.tp}</div>
+        </div>
+        <div style="margin-top:4px">
+          <span class="cf-metric"><span class="lbl">Accuracy</span> <span class="mv">${(cm.accuracy*100).toFixed(2)}%</span></span>
+          <span class="cf-metric"><span class="lbl">Precision</span> <span class="mv">${(cm.precision*100).toFixed(2)}%</span></span>
+          <span class="cf-metric"><span class="lbl">Recall</span> <span class="mv">${(cm.recall*100).toFixed(2)}%</span></span>
+          <span class="cf-metric"><span class="lbl">F1</span> <span class="mv">${(cm.f1*100).toFixed(2)}%</span></span>
+          <span class="cf-metric"><span class="lbl">Specificity</span> <span class="mv">${(cm.specificity*100).toFixed(2)}%</span></span>
+        </div>
+      </div>`;
+      addLogHTML(netID, html, 'finished');
+      refreshHistory();
+      return;
+    }
+
+    if (p.packetType === 105) { // STATS
+      f.mseData.push({ x: p.numberOfPasses, y: p.meanSumSquaredError });
+      f.pctData.push({ x: p.numberOfPasses, y: p.percentFactsCorrect });
+      const msg = `pass=${p.numberOfPasses}  MSE=${p.meanSumSquaredError.toFixed(6)}`
+                + `  correct=${p.percentFactsCorrect.toFixed(2)}%  dur=${p.trainingDuration}s`;
+      addLog(netID, msg, 'stats');
+      if (activeFeed === netID) drawChart();
+    } else if (p.packetType === 108) { // NETFINISHED
+      if (cancelledNets.has(netID)) {
+        cancelledNets.delete(netID);
+        f.state = 'cancelled';
+        addLog(netID, `⊘ Cancelled — pass=${p.numberOfPasses}  MSE=${p.meanSumSquaredError.toFixed(6)}`
+                    + `  correct=${p.percentFactsCorrect.toFixed(2)}%`, 'error');
+      } else {
+        f.state = 'finished';
+        addLog(netID, `✓ Finished — pass=${p.numberOfPasses}  MSE=${p.meanSumSquaredError.toFixed(6)}`
+                    + `  correct=${p.percentFactsCorrect.toFixed(2)}%`, 'finished');
+      }
+      renderFeedTabs();
+      refreshNetworks();
+      refreshServers();
+      refreshHistory();
+    } else if (p.packetType === 107) { // ERROR
+      f.state = 'error';
+      addLog(netID, `✗ Error: ${p.status}`, 'error');
+      renderFeedTabs();
+      refreshNetworks();
+    }
+  };
+
+  ws.onclose = () => {
+    const f = feeds.get(netID);
+    if (f && f.state === 'active') {
+      addLog(netID, 'WebSocket closed', 'info');
+      f.state = 'closed';
+      renderFeedTabs();
+    }
+  };
+  ws.onerror = () => addLog(netID, 'WebSocket error', 'error');
+}
+
+function unsubscribe(netID) {
+  const f = feeds.get(netID);
+  if (f) { try { f.ws.close(); } catch{} feeds.delete(netID); }
+  if (activeFeed === netID) {
+    activeFeed = feeds.size > 0 ? feeds.keys().next().value : null;
+  }
+  renderFeedTabs();
+  showFeed();
+}
+
+function addLog(netID, msg, cls) {
+  const f = feeds.get(netID);
+  if (!f) return;
+  const ts = new Date().toLocaleTimeString();
+  f.log.push({ ts, msg, cls, html: false });
+  if (f.log.length > 1000) f.log.shift();
+  if (activeFeed === netID) renderFeedLog();
+}
+
+function addLogHTML(netID, html, cls) {
+  const f = feeds.get(netID);
+  if (!f) return;
+  const ts = new Date().toLocaleTimeString();
+  f.log.push({ ts, msg: html, cls, html: true });
+  if (f.log.length > 1000) f.log.shift();
+  if (activeFeed === netID) renderFeedLog();
+}
+
+// ─── Feed UI ──────────────────────────────────────────────────────────────────
+function switchFeed(netID) {
+  activeFeed = netID;
+  renderFeedTabs();
+  showFeed();
+}
+
+function renderFeedTabs() {
+  const el = document.getElementById('feed-tabs');
+  if (feeds.size === 0) { el.innerHTML = ''; return; }
+  el.innerHTML = [...feeds.entries()].map(([id, f]) => {
+    const active = id === activeFeed ? ' active' : '';
+    const cls = active || f.state === 'active' ? active
+              : f.state === 'finished' ? ' finished'
+              : f.state === 'error' || f.state === 'closed' || f.state === 'cancelled' ? ' error' : '';
+    const tabLabel = f.label ? f.label : `Net #${id}`;
+    return `<button class="feed-tab${cls}" onclick="switchFeed(${id})">
+      ${tabLabel}
+      <span class="x" onclick="event.stopPropagation();unsubscribe(${id})">✕</span>
+    </button>`;
+  }).join('');
+}
+
+function showFeed() {
+  const empty   = document.getElementById('feed-empty');
+  const log     = document.getElementById('feed-log');
+  const chart   = document.getElementById('feed-chart-wrap');
+
+  if (activeFeed === null || !feeds.has(activeFeed)) {
+    empty.style.display = 'flex';
+    log.style.display   = 'none';
+    chart.style.display = 'none';
+    return;
+  }
+  empty.style.display = 'none';
+  log.style.display   = 'block';
+  chart.style.display = 'block';
+  renderFeedLog();
+  drawChart();
+}
+
+function renderFeedLog() {
+  const f = feeds.get(activeFeed);
+  if (!f) return;
+  const el = document.getElementById('feed-log');
+  el.innerHTML = f.log.map(e => {
+    if (e.html) return `<div class="log-${e.cls}" style="margin:4px 0;padding:4px;background:#161b22;border-radius:4px">
+      <span style="color:var(--muted);font-size:10px">[${e.ts}]</span><br>${e.msg}</div>`;
+    return `<div class="log-${e.cls}"><span style="color:var(--muted)">[${e.ts}]</span> ${e.msg}</div>`;
+  }).join('');
+  el.scrollTop = el.scrollHeight;
+}
+
+// ─── Chart ────────────────────────────────────────────────────────────────────
+function drawChart() {
+  const f = feeds.get(activeFeed);
+  const canvas = document.getElementById('feed-chart');
+  const wrap   = document.getElementById('feed-chart-wrap');
+  canvas.width  = wrap.clientWidth  || 320;
+  canvas.height = wrap.clientHeight || 220;
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  const PAD = { top: 16, right: 50, bottom: 28, left: 56 };
+  const CW = W - PAD.left - PAD.right;
+  const CH = H - PAD.top  - PAD.bottom;
+
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = '#0d1117';
+  ctx.fillRect(0, 0, W, H);
+
+  if (!f || f.mseData.length < 2) {
+    ctx.fillStyle = '#8b949e';
+    ctx.font = '12px system-ui';
+    ctx.textAlign = 'center';
+    ctx.fillText('Waiting for data…', W/2, H/2);
+    return;
+  }
+
+  const passes = f.mseData.map(d => d.x);
+  const mseVals = f.mseData.map(d => d.y);
+  const pctVals = f.pctData.map(d => d.y);
+
+  const xMin = Math.min(...passes), xMax = Math.max(...passes);
+  const mseMax = Math.max(...mseVals, 0.001);
+  const xRange = xMax - xMin || 1;
+
+  const toX = v => PAD.left + (v - xMin) / xRange * CW;
+  const toYmse = v => PAD.top + CH - (v / mseMax) * CH;
+  const toYpct = v => PAD.top + CH - (v / 100) * CH;
+
+  // Grid
+  ctx.strokeStyle = '#21262d';
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const y = PAD.top + i * CH / 4;
+    ctx.beginPath(); ctx.moveTo(PAD.left, y); ctx.lineTo(PAD.left + CW, y); ctx.stroke();
+  }
+
+  // MSE line (blue)
+  ctx.strokeStyle = '#388bfd'; ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  f.mseData.forEach((d, i) => {
+    const x = toX(d.x), y = toYmse(d.y);
+    i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+
+  // % correct line (green)
+  ctx.strokeStyle = '#3fb950'; ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  f.pctData.forEach((d, i) => {
+    const x = toX(d.x), y = toYpct(d.y);
+    i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+
+  // Axes labels
+  ctx.fillStyle = '#8b949e'; ctx.font = '10px monospace'; ctx.textAlign = 'right';
+  for (let i = 0; i <= 4; i++) {
+    const v = mseMax * (1 - i/4);
+    ctx.fillText(v.toFixed(3), PAD.left - 4, PAD.top + i * CH / 4 + 3);
+  }
+  ctx.textAlign = 'left';
+  for (let i = 0; i <= 4; i++) {
+    const v = 100 * (1 - i/4);
+    ctx.fillText(v.toFixed(0)+'%', PAD.left + CW + 4, PAD.top + i * CH / 4 + 3);
+  }
+
+  // X axis
+  ctx.textAlign = 'center';
+  const step = Math.ceil(xRange / 5);
+  for (let v = xMin; v <= xMax; v += step) {
+    ctx.fillText(v, toX(v), PAD.top + CH + 14);
+  }
+
+  // Legend
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#388bfd'; ctx.fillRect(PAD.left, 4, 10, 8);
+  ctx.fillStyle = '#8b949e'; ctx.fillText('MSE', PAD.left + 13, 12);
+  ctx.fillStyle = '#3fb950'; ctx.fillRect(PAD.left + 50, 4, 10, 8);
+  ctx.fillStyle = '#8b949e'; ctx.fillText('% correct', PAD.left + 63, 12);
+}
+
+// ─── Operation tabs ───────────────────────────────────────────────────────────
+function switchOp(op) {
+  currentOp = op;
+  document.querySelectorAll('#op-tabs .tab').forEach(b => b.classList.remove('active'));
+  event.target.classList.add('active');
+  document.getElementById('form-train').style.display   = (op==='train'||op==='retrain') ? 'grid' : 'none';
+  document.getElementById('form-test').style.display    = op==='test'    ? 'grid' : 'none';
+  document.getElementById('form-run').style.display     = op==='run'     ? 'block' : 'none';
+  document.getElementById('form-history').style.display = op==='history' ? 'block' : 'none';
+  document.getElementById('form-search').style.display  = op==='search'  ? 'grid' : 'none';
+  document.getElementById('launch-row').style.display   = op==='history' ? 'none'  : '';
+  document.getElementById('launch-btn').textContent     = op==='search'  ? '▶ Start Search' : '▶ Launch';
+  document.getElementById('launch-msg').textContent     = '';
+  if (op === 'history') refreshHistory();
+}
+
+function togglePreprocess() {
+  const body  = document.getElementById('preprocess-body');
+  const arrow = document.getElementById('preprocess-arrow');
+  const hdr   = document.querySelector('.preprocess-header');
+  const open  = body.classList.toggle('open');
+  hdr.classList.toggle('open', open);
+  arrow.textContent = open ? '▼' : '▶';
+}
+
+// ─── Dataset Analysis ─────────────────────────────────────────────────────────
+async function analyzeDataset() {
+  const infile   = document.getElementById('t-infile').value.trim();
+  const gtFirst  = document.getElementById('t-gtfirst').checked;
+  const hasHdr   = document.getElementById('t-header').checked;
+  const cat      = document.getElementById('t-cat').checked;
+  const neuronsRaw = document.getElementById('t-neurons').value;
+  const neurons  = neuronsRaw.split(',').map(n=>parseInt(n.trim())).filter(n=>!isNaN(n));
+  const nOut     = neurons.length ? neurons[neurons.length-1] : 1;
+
+  const panel    = document.getElementById('analysis-panel');
+  const spinner  = document.getElementById('analysis-spinner');
+  const body     = document.getElementById('analysis-body');
+
+  panel.classList.add('visible');
+  spinner.style.display = 'inline';
+  body.innerHTML = '';
+  document.getElementById('analyze-btn').disabled = true;
+
+  try {
+    const { ok, data } = await post('/api/analyze', {
+      infile, groundTruthFirst: gtFirst, inputFileHasHeader: hasHdr,
+      categoricalOutput: cat, nOut, conflictThreshold: 0.85
+    });
+
+    if (!ok) { body.innerHTML = `<span style="color:var(--red)">${data.error||'Error'}</span>`; return; }
+
+    const d = data;
+    const imbalancePct = d.majorityPct || 0;
+    const imbalanceCls = imbalancePct > 80 ? 'score-bad' : imbalancePct > 65 ? 'score-mid' : 'score-good';
+
+    let html = `<div class="analysis-row">
+      <div class="analysis-stat"><div class="lbl">Rows</div><div class="val">${d.rows.toLocaleString()}</div></div>
+      <div class="analysis-stat"><div class="lbl">Features</div><div class="val">${d.inputFeatures}</div></div>
+      <div class="analysis-stat"><div class="lbl">Classes</div><div class="val">${d.numClasses||'—'}</div></div>
+      <div class="analysis-stat"><div class="lbl">Binary features</div><div class="val">${d.allBinary?'Yes':'No'}</div></div>
+      <div class="analysis-stat"><div class="lbl">Constant features</div>
+        <div class="val ${d.constantFeatures>0?'score-mid':'score-good'}">${d.constantFeatures}</div></div>
+    </div>`;
+
+    // Class distribution bars
+    if (d.classDist && d.classDist.length) {
+      html += `<div class="class-bar-wrap">`;
+      d.classDist.forEach(c => {
+        const w = Math.round(c.pct);
+        html += `<div class="class-bar-row">
+          <div class="label">Class ${c.class}</div>
+          <div class="class-bar-outer"><div class="class-bar-inner" style="width:${w}%"></div></div>
+          <div class="class-bar-pct">${c.pct.toFixed(1)}%</div>
+          <div style="font-size:11px;color:var(--muted)">(${c.count.toLocaleString()})</div>
+        </div>`;
+      });
+      html += `</div>`;
+      if (imbalancePct > 70)
+        html += `<div class="conflict-warn" style="margin-top:6px">⚠ Majority class is ${imbalancePct.toFixed(1)}% — consider enabling Rebalancing</div>`;
+    }
+
+    // Conflicts
+    html += `<div style="margin-top:8px">`;
+    if (d.conflictPairs > 0) {
+      html += `<div class="conflict-warn">
+        ⚠ ${d.conflictPairs.toLocaleString()} conflict pair(s) found — ${d.conflictRows} unique rows involved<br>
+        Estimated accuracy ceiling: <b>${d.accuracyCeiling.toFixed(1)}%</b>
+        (similar inputs, different labels — suggests missing features or label noise)
+      </div>`;
+    } else {
+      html += `<div class="conflict-ok">✓ No conflict pairs detected (Tanimoto ≥ 0.85, different class)</div>`;
+    }
+    html += `</div>`;
+
+    // Recommendations
+    const recs = [];
+    if (imbalancePct > 70) recs.push('Enable <b>Rebalance classes</b> in Preprocessing');
+    if (d.constantFeatures > 0) recs.push(`Enable <b>Remove constant features</b> (${d.constantFeatures} zero-variance columns)`);
+    if (d.conflictPairs > 0) recs.push('Consider <b>PCA</b> or richer features to resolve conflicts');
+    if (recs.length) {
+      html += `<div style="margin-top:8px;font-size:11px;color:var(--orange)">
+        Recommendations: ${recs.join(' · ')}
+      </div>`;
+    }
+
+    // Auto-fill preprocessing if obvious
+    if (imbalancePct > 70) document.getElementById('pp-rebalance').checked = true;
+    if (d.constantFeatures > 0) document.getElementById('pp-noconst').checked = true;
+    if (recs.length) { document.querySelector('.preprocess-body').classList.add('open');
+                       document.querySelector('.preprocess-header').classList.add('open');
+                       document.getElementById('preprocess-arrow').textContent = '▼'; }
+    updatePreprocessBadge();
+
+    body.innerHTML = html;
+  } catch(e) {
+    body.innerHTML = `<span style="color:var(--red)">${e.message}</span>`;
+  } finally {
+    spinner.style.display = 'none';
+    document.getElementById('analyze-btn').disabled = false;
+  }
+}
+
+function updatePreprocessBadge() {
+  const rebal = document.getElementById('pp-rebalance').checked;
+  const nocon = document.getElementById('pp-noconst').checked;
+  const pca   = parseInt(document.getElementById('pp-pca').value) > 0;
+  const val   = parseFloat(document.getElementById('pp-val').value) > 0;
+  const count = [rebal,nocon,pca,val].filter(Boolean).length;
+  const badge = document.getElementById('preprocess-badge');
+  badge.textContent = count > 0 ? `(${count} active)` : '';
+  badge.style.color = count > 0 ? 'var(--blue)' : 'var(--muted)';
+}
+
+function toggleAdam() {
+  const on = document.getElementById('t-adam').checked;
+  document.getElementById('momentum-field').style.display = on ? 'none' : '';
+  document.getElementById('adam-fields').style.display    = on ? 'block' : 'none';
+}
+
+// ─── Auto-name derived files from the input file basename ────────────────────
+function autoNameFiles() {
+  const infile = document.getElementById('t-infile').value.trim();
+  if (!infile) return;
+  const dir  = infile.includes('/') ? infile.substring(0, infile.lastIndexOf('/') + 1) : '/';
+  const base = infile.split('/').pop().replace(/\.[^.]+$/, '');
+  if (!base) return;
+  document.getElementById('t-mtxfile').value = dir + base + '.mtx';
+  document.getElementById('t-outfile').value = dir + base + '_out.csv';
+  document.getElementById('t-stsfile').value = dir + base + '_sts.csv';
+}
+
+// ─── File picker ──────────────────────────────────────────────────────────────
+let _fpTargetId  = null;   // which input to populate on confirm
+let _fpSelected  = null;   // currently highlighted file path
+
+function fpOpen(targetInputId) {
+  _fpTargetId = targetInputId;
+  _fpSelected = null;
+  document.getElementById('fp-ok-btn').disabled = true;
+  document.getElementById('fp-selected').textContent = 'No file selected';
+  document.getElementById('fp-backdrop').classList.add('open');
+  fpNavigate('/');
+}
+
+function esc(s) { return s.replace(/\\/g,'\\\\').replace(/'/g,"\\'"); }
+
+function fpClose() {
+  document.getElementById('fp-backdrop').classList.remove('open');
+  _fpTargetId = null;
+  _fpSelected = null;
+}
+
+function fpConfirm() {
+  if (_fpSelected && _fpTargetId) {
+    document.getElementById(_fpTargetId).value = _fpSelected;
+    if (_fpTargetId === 't-infile') autoNameFiles();
+  }
+  fpClose();
+}
+
+async function fpNavigate(dir) {
+  const list = document.getElementById('fp-list');
+  const pathEl = document.getElementById('fp-path');
+  list.innerHTML = '<div style="padding:12px 14px;color:var(--muted);font-size:12px">Loading…</div>';
+  try {
+    const res  = await fetch('/api/files?dir=' + encodeURIComponent(dir));
+    const data = await res.json();
+    if (!res.ok) { list.innerHTML = `<div style="padding:12px 14px;color:var(--red)">${data.error}</div>`; return; }
+    pathEl.textContent = data.current;
+    let html = '';
+    if (data.parent !== null && data.parent !== undefined)
+      html += `<div class="fp-item dir" onclick="fpNavigate('${esc(data.parent)}')"><span class="fp-icon">↑</span>..</div>`;
+    for (const d of data.dirs)
+      html += `<div class="fp-item dir" onclick="fpNavigate('${esc(d.path)}')"><span class="fp-icon">📁</span>${esc(d.name)}</div>`;
+    for (const f of data.files)
+      html += `<div class="fp-item file" onclick="fpSelect('${esc(f.path)}', this)"><span class="fp-icon">📄</span>${esc(f.name)}</div>`;
+    if (!data.dirs.length && !data.files.length && data.parent === null)
+      html = '<div style="padding:12px 14px;color:var(--muted);font-size:12px">Empty directory</div>';
+    list.innerHTML = html;
+  } catch(e) {
+    list.innerHTML = `<div style="padding:12px 14px;color:var(--red)">${e.message}</div>`;
+  }
+}
+
+function fpSelect(path, el) {
+  document.querySelectorAll('.fp-item.file').forEach(e => e.style.background = '');
+  el.style.background = 'rgba(56,139,253,.15)';
+  _fpSelected = path;
+  document.getElementById('fp-selected').textContent = path;
+  document.getElementById('fp-ok-btn').disabled = false;
+}
+
+// ─── Launch ───────────────────────────────────────────────────────────────────
+async function launch() {
+  if (currentOp === 'search') { await launchSearch(); return; }
+
+  const msgEl = document.getElementById('launch-msg');
+  msgEl.textContent = 'Sending…'; msgEl.className = '';
+
+  try {
+    let body, path, netID;
+
+    if (currentOp === 'train' || currentOp === 'retrain') {
+      netID = parseInt(document.getElementById('t-netID').value);
+      const neuronsRaw = document.getElementById('t-neurons').value;
+      const neurons = neuronsRaw.split(',').map(n => parseInt(n.trim())).filter(n => !isNaN(n));
+      const useAdam = document.getElementById('t-adam').checked;
+
+      // Preprocessing options
+      const ppRebalance = document.getElementById('pp-rebalance').checked;
+      const ppNoconst   = document.getElementById('pp-noconst').checked;
+      const ppPca       = parseInt(document.getElementById('pp-pca').value) || 0;
+      const ppVal       = parseFloat(document.getElementById('pp-val').value) / 100 || 0;
+      const hasPreprocess = ppRebalance || ppNoconst || ppPca > 0 || ppVal > 0;
+
+      body = {
+        netID, neurons,
+        infile:   document.getElementById('t-infile').value,
+        mtxfile:  document.getElementById('t-mtxfile').value,
+        outfile:  document.getElementById('t-outfile').value,
+        stsfile:  document.getElementById('t-stsfile').value,
+        learningRate:              parseFloat(document.getElementById('t-lr').value),
+        momentum:                  useAdam ? 0 : parseFloat(document.getElementById('t-mom').value),
+        trainingTolerance:         parseFloat(document.getElementById('t-tol').value),
+        trainingSuccessPercentage: parseFloat(document.getElementById('t-pct').value),
+        trainingTimeout:           parseInt(document.getElementById('t-timeout').value),
+        weightDecay:               parseFloat(document.getElementById('t-wd').value),
+        dropoutRate:               parseFloat(document.getElementById('t-dropout').value),
+        activationFunction:        parseInt(document.getElementById('t-act').value),
+        useAdam,
+        adamBeta1:   useAdam ? parseFloat(document.getElementById('t-b1').value)  : 0.9,
+        adamBeta2:   useAdam ? parseFloat(document.getElementById('t-b2').value)  : 0.999,
+        adamEpsilon: useAdam ? parseFloat(document.getElementById('t-eps').value) : 1e-8,
+        inputFileHasHeader: document.getElementById('t-header').checked,
+        groundTruthFirst:   document.getElementById('t-gtfirst').checked,
+        categoricalOutput:  document.getElementById('t-cat').checked,
+        validationFile:     document.getElementById('t-valfile').value.trim() || null,
+      };
+      if (hasPreprocess) {
+        body.preprocess = {
+          rebalance:              ppRebalance,
+          removeConstantFeatures: ppNoconst,
+          pcaComponents:          ppPca,
+          valSplitFraction:       ppVal
+        };
+      }
+      path = currentOp === 'retrain' ? '/api/retrain' : '/api/train';
+
+    } else if (currentOp === 'test') {
+      netID = parseInt(document.getElementById('ts-netID').value);
+      body = {
+        netID,
+        infile:          document.getElementById('ts-infile').value,
+        mtxfile:         document.getElementById('ts-mtxfile').value,
+        outfile:         document.getElementById('ts-outfile').value,
+        failedfactsfile: document.getElementById('ts-fffile').value,
+        testingTolerance: parseFloat(document.getElementById('ts-tol').value),
+        inputFileHasHeader: document.getElementById('ts-header').checked,
+        groundTruthFirst:   document.getElementById('ts-gtfirst').checked,
+        categoricalOutput:  document.getElementById('ts-cat').checked,
+        outputLabelFirst:   document.getElementById('ts-lblfirst').checked,
+      };
+      path = '/api/test';
+
+    } else { // run
+      netID = parseInt(document.getElementById('r-netID').value);
+      body = {
+        netID,
+        infile:  document.getElementById('r-infile').value,
+        mtxfile: document.getElementById('r-mtxfile').value,
+        outfile: document.getElementById('r-outfile').value,
+        inputFileHasHeader: document.getElementById('r-header').checked,
+        categoricalOutput:  document.getElementById('r-cat').checked,
+        outputLabelFirst:   document.getElementById('r-lblfirst').checked,
+      };
+      path = '/api/run';
+    }
+
+    const { ok, data } = await post(path, body);
+    if (ok) {
+      let statusText = `✓ ${data.status || 'Started'} → ${data.server}`;
+      if (data.preprocess) {
+        const pp = data.preprocess;
+        const ppParts = [];
+        if (pp.removedFeats > 0) ppParts.push(`−${pp.removedFeats} const features`);
+        if (pp.oversampled > 0)  ppParts.push(`+${pp.oversampled} oversampled`);
+        if (pp.valRows > 0)      ppParts.push(`${pp.valRows} val rows held out`);
+        if (pp.pcaDim > 0)       ppParts.push(`PCA→${pp.pcaDim}D`);
+        if (ppParts.length) statusText += `  [${ppParts.join(', ')}]`;
+        document.getElementById('pp-status').textContent = ppParts.join(' · ');
+      }
+      // Use server-assigned netID (auto-allocated or explicit)
+      const assignedNetID = data.netID || netID;
+      if (assignedNetID) {
+        // Update the UI field so the user sees the assigned ID
+        const netIDEl = document.getElementById('t-netID');
+        if (netIDEl && (currentOp === 'train' || currentOp === 'retrain'))
+          netIDEl.value = assignedNetID;
+        statusText += `  (net ${assignedNetID})`;
+      }
+      msgEl.textContent = statusText;
+      msgEl.className = 'ok';
+      if (assignedNetID) subscribe(assignedNetID, data.server || '?');
+      // Reset netID field so next launch gets a fresh server-allocated ID.
+      const netIDEl2 = document.getElementById('t-netID');
+      if (netIDEl2) netIDEl2.value = 0;
+      refreshNetworks();
+    } else {
+      const ccodeNames = {1:'file open error',2:'file read error',3:'file write error',
+        4:'file not found',8:'packet validation error',16:'network already processing',32:'packet type error'};
+      const detail = data.error || data.status
+        || (data.ccode ? ccodeNames[data.ccode] || `ccode=${data.ccode}` : '')
+        || 'unknown error';
+      msgEl.textContent = `✗ ${detail}`;
+      msgEl.className = 'err';
+    }
+  } catch(e) {
+    msgEl.textContent = `✗ ${e.message}`;
+    msgEl.className = 'err';
+  }
+}
+
+// ─── Training History ─────────────────────────────────────────────────────────
+async function refreshHistory() {
+  try {
+    const runs = await get('/api/history');
+    const badge = document.getElementById('hist-badge');
+    if (badge) badge.textContent = runs.length;
+
+    const tbody = document.getElementById('hist-body');
+    if (!tbody) return;
+    if (!runs.length) {
+      tbody.innerHTML = '<tr><td colspan="9" class="empty-msg">No history yet</td></tr>';
+      return;
+    }
+    tbody.innerHTML = runs.map(r => {
+      const ts    = r.startTime ? r.startTime.replace('T',' ').replace('Z','') : '—';
+      const acc   = r.finalAccuracy ? r.finalAccuracy.toFixed(2) + '%' : '—';
+      const ok    = r.success ? 'hist-success' : r.endTime ? 'hist-fail' : '';
+      const label = r.success ? '✓' : r.endTime ? '✗' : '⋯';
+      const inf   = r.infile ? r.infile.split('/').pop() : '—';
+      const cm    = r.confusion && r.confusion !== null
+        ? `F1:${(r.confusion.f1*100).toFixed(1)}%` : '—';
+      const lr    = r.learningRate ? r.learningRate.toExponential(1) : '—';
+      return `<tr>
+        <td><b class="${ok}">${label} ${r.id}</b></td>
+        <td style="white-space:nowrap">${ts}</td>
+        <td>${r.netID}</td>
+        <td style="font-family:var(--mono);font-size:10px">${r.server||'—'}</td>
+        <td title="${r.infile||''}" style="max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${inf}</td>
+        <td>${lr}</td>
+        <td>${r.passes||0}</td>
+        <td class="${ok}">${acc}</td>
+        <td>${cm}</td>
+      </tr>`;
+    }).join('');
+  } catch(e) { /* silently fail */ }
+}
+
+// ─── Help tooltips ────────────────────────────────────────────────────────────
+const helpText = {
+  lr:      '<b>Learning rate</b> — Controls how large each weight update is. Lower = slower but more stable. Default 0.001 works well with Adam; try 0.01–0.1 for SGD.',
+  tol:     '<b>Training tolerance</b> — A fact is counted as "correct" when |predicted − expected| is within this value. For binary sigmoid output, 0.1–0.2 works well.',
+  pct:     '<b>Success % target</b> — Training stops when this percentage of training facts are within tolerance. Higher = more passes = higher risk of overfitting.',
+  timeout: '<b>Timeout (seconds)</b> — Hard time limit. Training exits after this many seconds regardless of accuracy. Set to 0 for no limit.',
+  wd:      '<b>Weight decay (L2 regularisation)</b> — Shrinks weights slightly each update to prevent large values and overfitting. Typical: 1e-5–1e-3. Set to 0 to disable. Most effective combined with dropout.',
+  dropout: '<b>Dropout rate</b> — Fraction of hidden neurons randomly zeroed each forward pass during training. Prevents co-adaptation and overfitting. 0.5 is a good starting point. Set to 0 to disable.',
+  act:     '<b>Activation function</b> — Non-linearity applied to each neuron\'s output.<br>• <b>Sigmoid</b>: output ∈ (0,1), classic for binary classification<br>• <b>Tanh</b>: zero-centred, output ∈ (−1,1)<br>• <b>ReLU</b>: fast, avoids vanishing gradients but neurons can die<br>• <b>Leaky ReLU</b>: like ReLU but prevents dead neurons',
+  adam:    '<b>Adam optimiser</b> — Adaptive per-weight learning rates using gradient history. Converges faster than SGD, especially on sparse inputs like Morgan fingerprints. Recommended for most tasks. Uncheck to use SGD + momentum instead.',
+  mom:     '<b>Momentum (SGD)</b> — Fraction of the previous weight update added to the current one. Smooths oscillations and speeds convergence. Typical value: 0.9. Only used when Adam is off.',
+  b1:      '<b>Adam β₁</b> — Decay rate for the gradient mean (first moment). Controls how fast the running average forgets old gradients. Default 0.9 is almost always correct.',
+  b2:      '<b>Adam β₂</b> — Decay rate for the squared-gradient variance (second moment). Default 0.999 is almost always correct. Rarely needs tuning.',
+  eps:     '<b>Adam ε (epsilon)</b> — Small constant in the denominator to prevent division by zero. Default 1e-8. Increase to 1e-6 if training is unstable on very sparse data.',
+  header:  '<b>Input file has header</b> — Check if the first row of your CSV contains column names instead of data. The header row is skipped during training.',
+  gtfirst: '<b>Ground truth columns first</b> — Check if the label/output column(s) appear before the feature columns. For Tox21 data (label, feat0, feat1, …) this should be checked.',
+  cat:     '<b>Categorical output (one-hot)</b> — Check for classification with integer class labels (0, 1, 2…). The label is internally expanded to a one-hot vector. Uncheck for regression or raw multi-column output.',
+  lblfirst:'<b>Output label column first</b> — In the output CSV, write the predicted class label as the first column rather than after the inputs.',
+  tstol:   '<b>Testing tolerance</b> — A fact is "correct" during testing when |predicted − expected| ≤ this value. Should match the value used during training for consistent accuracy numbers.',
+  rebal:   '<b>Rebalance classes</b> — Oversample the minority class by duplicating rows until classes are equal size. Use when one class dominates (e.g. 80% / 20% split) to prevent the network from ignoring the minority class.',
+  noconst: '<b>Remove constant features</b> — Drop input columns that have the same value in every row. These carry no information and waste network capacity. Check after running Analyze to see the count.',
+  pca:     '<b>PCA components</b> — Project inputs to the top-N principal components before training. Reduces dimensionality and can help resolve conflicting training facts. Set to 0 to disable.',
+  val:     '<b>Validation split %</b> — Hold out this percentage of rows for a post-training confusion matrix. These rows are NOT used for weight updates — they measure true out-of-sample performance.',
+};
+
+function showHelp(key, btn) {
+  const popup = document.getElementById('help-popup');
+  const text  = helpText[key];
+  if (!text) return;
+  popup.innerHTML = text;
+  popup.classList.add('visible');
+  const r  = btn.getBoundingClientRect();
+  let left = r.left;
+  let top  = r.bottom + 6;
+  if (left + 284 > window.innerWidth - 10) left = window.innerWidth - 294;
+  if (top  + 120 > window.innerHeight)     top  = r.top - 6 - popup.offsetHeight;
+  popup.style.left = Math.max(4, left) + 'px';
+  popup.style.top  = Math.max(4, top)  + 'px';
+  event.stopPropagation();
+}
+
+document.addEventListener('click', () => {
+  document.getElementById('help-popup').classList.remove('visible');
+});
+
+// ─── Hyperparameter Search ────────────────────────────────────────────────────
+function toggleSrOverrides() {
+  const body  = document.getElementById('sr-overrides-body');
+  const arrow = document.getElementById('sr-overrides-arrow');
+  const hdr   = body.previousElementSibling;
+  const open  = body.classList.toggle('open');
+  hdr.classList.toggle('open', open);
+  arrow.textContent = open ? '▼' : '▶';
+}
+
+function updateSrBadge() {
+  const locked = [
+    document.getElementById('sr-neurons').value.trim(),
+    document.getElementById('sr-dropout').value.trim(),
+    document.getElementById('sr-tsp').value.trim(),
+    document.getElementById('sr-act').value,
+    parseInt(document.getElementById('sr-timeout').value) > 0 ? '1' : '',
+  ].filter(Boolean).length;
+  const maxT = parseInt(document.getElementById('sr-maxtrials').value);
+  const badge = document.getElementById('sr-overrides-badge');
+  const parts = [];
+  if (maxT !== 10) parts.push(`${maxT} trials`);
+  if (locked > 0) parts.push(`${locked} locked`);
+  badge.textContent = parts.length ? `(${parts.join(', ')})` : '';
+  badge.style.color = parts.length ? 'var(--blue)' : 'var(--muted)';
+}
+
+async function launchSearch() {
+  const msgEl = document.getElementById('launch-msg');
+  msgEl.textContent = 'Starting search…'; msgEl.className = '';
+
+  const name   = document.getElementById('sr-name').value.trim();
+  const infile = document.getElementById('sr-infile').value.trim();
+  if (!name)   { msgEl.textContent = '✗ Model name required';   msgEl.className = 'err'; return; }
+  if (!infile) { msgEl.textContent = '✗ Training file required'; msgEl.className = 'err'; return; }
+
+  const body = {
+    infile,
+    groundTruthFirst:   document.getElementById('sr-gtfirst').checked,
+    inputFileHasHeader: document.getElementById('sr-header').checked,
+    categorical:        document.getElementById('sr-cat').checked,
+  };
+
+  const valfile = document.getElementById('sr-valfile').value.trim();
+  if (valfile) body.validationFile = valfile;
+
+  const maxTrials = parseInt(document.getElementById('sr-maxtrials').value) || 10;
+  if (maxTrials !== 10) body.maxTrials = maxTrials;
+
+  const timeout = parseInt(document.getElementById('sr-timeout').value) || 0;
+  if (timeout > 0) body.timeoutTotal = timeout;
+
+  const neuronsRaw = document.getElementById('sr-neurons').value.trim();
+  if (neuronsRaw) {
+    const neurons = neuronsRaw.split(',').map(n => parseInt(n.trim())).filter(n => !isNaN(n));
+    if (neurons.length) body.neurons = neurons;
+  }
+
+  const dropoutRaw = document.getElementById('sr-dropout').value.trim();
+  if (dropoutRaw !== '') body.dropoutRate = parseFloat(dropoutRaw);
+
+  const tspRaw = document.getElementById('sr-tsp').value.trim();
+  if (tspRaw !== '') body.trainingSuccessPercentage = parseFloat(tspRaw);
+
+  const actVal = document.getElementById('sr-act').value;
+  if (actVal !== '') body.activationFunction = parseInt(actVal);
+
+  // Clear previous trial results
+  document.getElementById('sr-trial-body').innerHTML = '';
+  document.getElementById('sr-best').innerHTML = '';
+  document.getElementById('sr-results').style.display = 'none';
+
+  try {
+    const { ok, data } = await post(`/api/models/${encodeURIComponent(name)}/train`, body);
+    if (ok && data.searching) {
+      msgEl.textContent = `✓ Search started — ${data.trials} trials, net #${data.netID} (${data.rows} rows, ${data.features} features)`;
+      msgEl.className = 'ok';
+      document.getElementById('sr-results').style.display = '';
+      subscribe(data.netID, data.server || '?', `Search: ${name}`);
+      refreshNetworks();
+    } else if (ok) {
+      // Fell through to single-trial path (all params were locked)
+      msgEl.textContent = `✓ ${data.status || 'Started'} — net #${data.netID}`;
+      msgEl.className = 'ok';
+      subscribe(data.netID, data.server || '?');
+      refreshNetworks();
+    } else {
+      msgEl.textContent = `✗ ${data.error || data.status || 'Error'}`;
+      msgEl.className = 'err';
+    }
+  } catch(e) {
+    msgEl.textContent = `✗ ${e.message}`;
+    msgEl.className = 'err';
+  }
+}
+
+// ─── Init ─────────────────────────────────────────────────────────────────────
+async function refreshAll() {
+  await refreshServers();
+  await refreshNetworks();
+}
+
+(async () => {
+  // Restore saved API key into the input field
+  const saved = localStorage.getItem('nnsd_api_key');
+  if (saved) {
+    document.getElementById('api-key-input').value = saved;
+    await refreshAll();
+  } else {
+    setStatus(false, 'Enter API key');
+  }
+  setInterval(refreshServers,  30000);
+  setInterval(refreshNetworks, 10000);
+  toggleAdam();
+  autoNameFiles();
+})();
+</script>
+</body>
+</html>

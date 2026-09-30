@@ -1,0 +1,113 @@
+In the past I have run a test for conflicting training examples.  The idea is 
+ if the input vector value are all within 10% between two training facts, but   
+the output vector values are well outside the 10% difference, then these        
+training facts are in conflict - the same input vector is creating output       
+vectors that are radically different.  It points to some sort of class value in 
+ the input that is missing that would explain the differeing output vectors.    
+The neural network is approximating a function and part of the definition of a  
+function is that the input vector should not create more than one output value. 
+                                                                                
+● This is a fundamental test — it checks whether the training data is even      
+  consistent with being a function. A neural net approximates f(x) → y, and if  
+  two x values that are essentially the same produce different y values, you've
+  given the network an impossible task. It will split the difference or
+  oscillate, and accuracy will plateau below the theoretical maximum regardless
+  of architecture or training duration.                                         
+   
+  ---                                                                           
+  The Formal Concept                                        
+                    
+  In QSAR (drug discovery ML) this is called an activity cliff — structurally
+  similar compounds with radically different biological activity. It's
+  well-documented and sometimes genuine, but it always means one of two things:
+
+  1. Missing feature: the input representation doesn't capture the structural   
+  difference responsible for the output difference. For Morgan fingerprints:
+  stereochemistry (chirality), 3D conformation, ionization state, and protein   
+  binding pocket complementarity are all invisible to a 2D bit vector. Two      
+  compounds identical in 2048-bit fingerprint space may differ only in a chiral
+  center — which determines whether the molecule fits the AhR binding pocket or 
+  not.                                                      
+  2. Label noise: assay variability. Biological assays have reproducibility
+  limits. The same compound run twice may flip class at a decision boundary
+  threshold.                              
+
+In general ML terms, this is the functional consistency requirement: a        
+  well-defined training set must satisfy ∀ xᵢ ≈ xⱼ → yᵢ ≈ yⱼ. Violations don't
+  mean the network can't train, they mean it can't win — the Bayes error floor  
+  is above zero and you can't know what it is until you measure the conflicts.  
+   
+  ---                                                                           
+  Algorithm Considerations for nnsd_client                  
+                                              
+  The naive approach is O(n²) pairwise comparison — for 9250 samples that's ~42M
+   pairs. Feasible in C++ with early exit, but slow.
+                                                                                
+  The right similarity metric matters. For continuous features, percentage
+  difference per dimension works. For binary Morgan fingerprints, the right     
+  metric is Tanimoto coefficient:                           
+                                                                                
+  T(A,B) = |A ∩ B| / |A ∪ B|  (bits set in both / bits set in either)
+                                                                                
+  T ≥ 0.85 is the conventional "similar compound" threshold in cheminformatics.
+  Two compounds with T ≥ 0.85 but different activity labels are a confirmed
+  activity cliff.                                                               
+                                                                                
+  Practical optimizations:                                                      
+  - Index by popcount (bit count) first — Tanimoto ≥ 0.85 constrains how        
+  different the popcount can be, so you only compare rows in a narrow popcount
+  band                                                                        
+  - For generic float inputs: k-d tree or locality-sensitive hashing to find
+  approximate near-neighbors without exhaustive search                          
+  - Sample-based: check k random neighbors per row rather than all pairs — fast,
+   probabilistic, good enough for a report                                      
+                                                            
+  What to do with conflicts:                                                    
+  - Report only: tell the user "N conflict pairs found involving M unique
+  training rows" and their indices. Let them decide.                            
+  - Remove one from each pair: heuristic (keep the majority class label in
+  conflict clusters), but this silently destroys data                           
+  - Cluster and flag: group conflicts by input proximity, report the cluster    
+  size and label distribution — this is the most informative output because a
+  cluster of 20 compounds all labeled positive except 2 labeled negative is     
+  probably 2 bad labels, whereas a 10/10 split is a genuine missing feature     
+   
+---                                                                           
+  What This Tells You Before Training Starts                
+                                                                                
+  The conflict rate gives you an upper bound on achievable accuracy. If 8% of
+  your training examples are in conflict pairs, you cannot get above ~96% on
+  training data with those conflicts present, no matter how long you train or   
+  how large the network. This is more useful information than watching the
+  accuracy plateau during training and wondering why.                           
+                                                            
+  For the Tox21 AhR dataset specifically, activity cliffs are expected — it's   
+  one of the harder assays because AhR is a promiscuous receptor with multiple
+  ligand binding modes. The 2D fingerprint representation is known to miss
+  relevant 3D pharmacophore information.                                        
+   
+  ---                                                                           
+  Addition to the nnsd_client List                          
+                                              
+  This belongs at priority 0 — run it before training, not during:
+                                              
+  Priority: 0                                                                   
+  Task: Conflict detection — find input-similar, output-different pairs
+  Why: Sets the ceiling on achievable accuracy before wasting GPU time;         
+    identifies missing features; distinguishes label noise from genuine cliffs
+  ────────────────────────────────────────                                      
+  Priority: 1                                               
+  Task: Class distribution + auto-rebalance
+  Why: ...
+  ────────────────────────────────────────                                      
+  Priority: 2                                 
+  Task: Train/validation split                                                  
+  Why: ...                                                  
+                                                                                
+  The conflict report is also the best demo artifact — "Before training, I found
+   47 conflicting example pairs. This means the theoretical accuracy ceiling    
+  with this feature set is approximately 94.3%. If you need higher accuracy,
+  these are the compounds where additional features (3D conformation, charge    
+  state) would help most." That's something a domain expert can actually act on.
+                                                                                
+

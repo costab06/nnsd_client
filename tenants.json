@@ -1,0 +1,18 @@
+[
+  {
+    "id":                 "admin",
+    "name":               "Admin",
+    "apiKey":             "admin-secret-key-change-me",
+    "dataRoot":           "",
+    "maxConcurrentJobs":  100,
+    "isAdmin":            true
+  },
+  {
+    "id":                 "demo-bio",
+    "name":               "Biology Demo",
+    "apiKey":             "demo-bio-key-change-me",
+    "dataRoot":           "/tox21",
+    "maxConcurrentJobs":  5,
+    "isAdmin":            false
+  }
+]

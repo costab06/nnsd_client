@@ -1,0 +1,2145 @@
+#include "HttpServer.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <filesystem>
+#include <chrono>
+#include <climits>
+#include <ctime>
+#include <fstream>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <unistd.h>
+
+using json = nlohmann::json;
+
+// ─── Logging helper ───────────────────────────────────────────────────────────
+// Writes a timestamped line to stderr.  All [nnsd_client] log output uses this
+// so every line has a consistent "HH:MM:SS [tag] message" format that is easy
+// to grep and correlate with the nnsd log.
+static void logLine(const std::string& tag, const std::string& msg) {
+    auto now = std::chrono::system_clock::now();
+    std::time_t t = std::chrono::system_clock::to_time_t(now);
+    std::tm tm{};
+    localtime_r(&t, &tm);
+    char ts[12];
+    std::strftime(ts, sizeof(ts), "%H:%M:%S", &tm);
+    std::cerr << ts << " [" << tag << "] " << msg << "\n";
+}
+
+// ─── TrainingRun JSON ─────────────────────────────────────────────────────────
+
+json TrainingRun::toJSON() const {
+    return {
+        {"id",            id},
+        {"startTime",     startTime},
+        {"endTime",       endTime},
+        {"netID",         netID},
+        {"server",        server},
+        {"infile",        infile},
+        {"mtxfile",       mtxfile},
+        {"neurons",       neurons},
+        {"useAdam",       useAdam},
+        {"learningRate",  learningRate},
+        {"finalAccuracy", finalAccuracy},
+        {"passes",        passes},
+        {"success",       success},
+        {"valFile",       valFile},
+        {"confusion",     confusionMatrix},
+        {"tenantId",      tenantId}
+    };
+}
+
+static std::string nowISO() {
+    auto t  = std::chrono::system_clock::now();
+    auto tt = std::chrono::system_clock::to_time_t(t);
+    struct tm buf{};
+    gmtime_r(&tt, &buf);
+    std::ostringstream ss;
+    ss << std::put_time(&buf, "%Y-%m-%dT%H:%M:%SZ");
+    return ss.str();
+}
+
+// ---------------------------------------------------------------------------
+// Construction / destruction
+// ---------------------------------------------------------------------------
+
+HttpServer::HttpServer(ClientConfig cfg)
+    : m_cfg(std::move(cfg))
+    , m_models(binaryDir(), m_cfg.mountPoint, m_nextNetID)
+{
+    m_state = makeFileStateBackend(binaryDir());
+    m_tenants.load(binaryDir() + "/tenants.json");
+
+    // Server registry: seed from static config, then overlay servers.json.
+    m_registry.seed(m_cfg.serverHosts);
+    m_registry.load(binaryDir() + "/servers.json");
+    logLine("nnsd_client", std::to_string(m_registry.all().size()) + " server host(s)");
+
+    // Named-model registry.
+    m_models.ensureModelDir();
+    m_models.load();
+    logLine("nnsd_client", std::to_string(m_models.all().size()) + " model(s) in registry");
+
+    // Redis Stream publisher (TCP listener → Redis) and consumer (Redis → onAsyncPacket).
+    m_redisPub = std::make_unique<RedisStreamPublisher>(
+        m_cfg.redisHost, m_cfg.redisPort, m_cfg.redisStream);
+    m_redisCon = std::make_unique<RedisStreamConsumer>(
+        m_cfg.redisHost, m_cfg.redisPort,
+        m_cfg.redisStream, m_cfg.redisGroup,
+        [this](const Packet& p) { onAsyncPacket(p); });
+
+    // A single NnsdClient owns the async TCP callback listener.
+    // Packets received via TCP are forwarded into the Redis stream.
+    m_listener = std::make_unique<NnsdClient>(
+        "127.0.0.1", m_cfg.serverPort, m_cfg.localInterface);
+
+    m_listener->startAsyncListener(
+        [this](const Packet& p) { m_redisPub->publish(p); },
+        m_cfg.listenPort);
+    m_redisCon->start();
+
+    logLine("nnsd_client", "async callback listener on port " +
+            std::to_string(m_listener->callbackPort()) + " → Redis stream " + m_cfg.redisStream);
+
+    loadHistory();
+    logLine("nnsd_client", std::to_string(m_history.size()) + " training run(s) in history");
+}
+
+HttpServer::~HttpServer() {
+    m_listener->stopAsyncListener();
+    if (m_redisCon) m_redisCon->stop();
+}
+
+// ─── Training history ─────────────────────────────────────────────────────────
+
+void HttpServer::loadHistory() {
+    std::lock_guard lk(m_historyMu);
+    m_history = m_state->loadHistory();
+    int savedNext = m_state->loadNextNetID();
+    m_nextNetID.store(savedNext, std::memory_order_relaxed);
+}
+
+void HttpServer::saveHistory() {
+    // Caller must hold m_historyMu.
+    m_state->saveHistory(m_history);
+    m_state->saveNextNetID(m_nextNetID.load(std::memory_order_relaxed));
+}
+
+int HttpServer::addRun(TrainingRun r) {
+    std::lock_guard lk(m_historyMu);
+    r.id = m_history.empty() ? 1 : m_history.back().id + 1;
+    m_history.push_back(r);
+    saveHistory();
+    return r.id;
+}
+
+void HttpServer::updateRun(int id, std::function<void(TrainingRun&)> fn) {
+    std::lock_guard lk(m_historyMu);
+    for (auto& r : m_history)
+        if (r.id == id) { fn(r); break; }
+    saveHistory();
+}
+
+// ─── Broadcast arbitrary JSON to WS clients ───────────────────────────────────
+
+void HttpServer::broadcastJSON(int netID, const json& msg) {
+    std::set<crow::websocket::connection*> clients;
+    {
+        std::lock_guard lk(m_networksMu);
+        auto it = m_networks.find(netID);
+        if (it == m_networks.end()) return;
+        clients = it->second.wsClients;
+    }
+    std::string s = msg.dump();
+    for (auto* conn : clients)
+        try { conn->send_text(s); } catch (...) {}
+}
+
+// ---------------------------------------------------------------------------
+// Public entry point
+// ---------------------------------------------------------------------------
+
+void HttpServer::run() {
+    CrowApp app;
+
+    auto& cors = app.get_middleware<crow::CORSHandler>();
+    cors.global()
+        .origin("*")
+        .methods("GET"_method, "POST"_method, "DELETE"_method, "OPTIONS"_method)
+        .headers("Content-Type", "Authorization");
+
+    setupRoutes(app);
+
+#ifdef NNSD_HAVE_TLS
+    if (m_cfg.tlsEnabled) {
+        if (m_cfg.tlsCertFile.empty() || m_cfg.tlsKeyFile.empty())
+            throw std::runtime_error(
+                "[nnsd_client] tlsEnabled=true but tlsCertFile or tlsKeyFile not set");
+        logLine("nnsd_client", "HTTPS on port " + std::to_string(m_cfg.httpPort) +
+                "  cert=" + m_cfg.tlsCertFile);
+        app.port(m_cfg.httpPort)
+           .ssl_file(m_cfg.tlsCertFile, m_cfg.tlsKeyFile)
+           .multithreaded()
+           .run();
+        return;
+    }
+#else
+    if (m_cfg.tlsEnabled)
+        logLine("nnsd_client", "WARNING: tlsEnabled=true but binary compiled without OpenSSL — running HTTP");
+#endif
+
+    logLine("nnsd_client", "HTTP on port " + std::to_string(m_cfg.httpPort));
+    app.port(m_cfg.httpPort)
+       .multithreaded()
+       .run();
+}
+
+// ---------------------------------------------------------------------------
+// Server selection
+// ---------------------------------------------------------------------------
+
+// Score a single GPU: higher is better.
+// vram is normalised against 8 GB; util inverted so idle = 1.0.
+static float gpuUnitScore(long vramFreeMB, int utilPct) {
+    float vram = vramFreeMB > 0 ? static_cast<float>(vramFreeMB) / 8192.0f : 0.0f;
+    float util = 1.0f - static_cast<float>(utilPct) / 100.0f;
+    return (vram + util) / 2.0f;
+}
+
+float HttpServer::serverScore(const Packet& r) const {
+    float normLoad = (r.cpuCount > 0)
+        ? r.loadAvg / static_cast<float>(r.cpuCount)
+        : r.loadAvg;
+
+    float penalty = static_cast<float>(r.activeNetworks) * 0.1f;
+
+    // Per-GPU scoring: use the best available GPU on this server.
+    // Falls back to the aggregate COEF fields for older nnsd versions.
+    float gpuScore = 0.0f;
+    if (!r.perGpuStats.empty()) {
+        for (const auto& g : r.perGpuStats)
+            gpuScore = std::max(gpuScore, gpuUnitScore(g.vramFreeMB, g.utilPct));
+    } else if (r.gpuCount > 0) {
+        gpuScore = gpuUnitScore(r.gpuVramFreeMB, r.gpuUtilPct);
+    }
+
+    return normLoad + penalty - gpuScore;
+}
+
+std::string HttpServer::selectServer() {
+    std::string best;
+    float bestScore = std::numeric_limits<float>::max();
+
+    for (const auto& host : m_registry.all()) {
+        try {
+            NnsdClient probe(host, m_cfg.serverPort, m_cfg.localInterface);
+            Packet r = probe.coef();
+            float s  = serverScore(r);
+            if (s < bestScore) { bestScore = s; best = host; }
+        } catch (const std::exception& e) {
+            logLine("select", host + " unreachable: " + e.what());
+        }
+    }
+    return best;
+}
+
+// ---------------------------------------------------------------------------
+// Per-request NnsdClient factory (cheap, one TCP connection per call)
+// ---------------------------------------------------------------------------
+
+std::unique_ptr<NnsdClient> HttpServer::makeClient(const std::string& host) const {
+    auto c = std::make_unique<NnsdClient>(host, m_cfg.serverPort, m_cfg.localInterface);
+    c->setCallbackPort(m_listener->callbackPort());
+    return c;
+}
+
+// ---------------------------------------------------------------------------
+// Async callback — called from the listener thread
+// ---------------------------------------------------------------------------
+
+void HttpServer::onAsyncPacket(const Packet& p) {
+    std::set<crow::websocket::connection*> clients;
+    std::string  valFile, pcaFile, infileRel, mtxfile, nnsdHost;
+    bool  gtFirst = true, hasHeader = false, categorical = false, cancelled = false, isValTest = false;
+    int   nOut = 1, runID = 0;
+    std::string searchModelName;
+    int         searchAnchorID  = 0;
+    int         searchTrialIdx  = -1;
+
+    {
+        std::lock_guard lock(m_networksMu);
+        auto it = m_networks.find(p.netID);
+        if (it == m_networks.end()) return;
+        auto& info = it->second;
+        auto& buf  = info.packetBuffer;
+        buf.push_back(p);
+        if (buf.size() > 200) buf.erase(buf.begin());
+        clients    = info.wsClients;
+        valFile    = info.valFile;
+        pcaFile    = info.pcaFile;
+        infileRel  = info.infileRel;
+        mtxfile    = info.mtxfile;
+        gtFirst    = info.gtFirst;
+        hasHeader  = info.hasHeader;
+        categorical = info.categorical;
+        nOut       = info.nOut;
+        runID      = info.runID;
+        cancelled        = info.cancelled;
+        nnsdHost         = info.nnsdHost;
+        isValTest        = info.isValTest;
+        searchModelName  = info.searchModelName;
+        searchAnchorID   = info.searchAnchorID;
+        searchTrialIdx   = info.searchTrialIdx;
+    }
+
+    const std::string msg = p.toJSON();
+    for (auto* conn : clients)
+        try { conn->send_text(msg); } catch (...) {}
+
+    // Forward all packets to the search anchor's WS subscribers so clients
+    // subscribed to the session channel see real-time per-trial STATS.
+    if (searchAnchorID > 0) {
+        std::set<crow::websocket::connection*> anchorClients;
+        {
+            std::lock_guard lk(m_networksMu);
+            auto ait = m_networks.find(searchAnchorID);
+            if (ait != m_networks.end()) anchorClients = ait->second.wsClients;
+        }
+        for (auto* conn : anchorClients)
+            try { conn->send_text(msg); } catch (...) {}
+    }
+
+    if (p.packetType == NETFINISHED_PACKET || p.packetType == ERROR_PACKET) {
+        bool success = (p.packetType == NETFINISHED_PACKET);
+
+        // ── Validation test completed ─────────────────────────────────────────
+        if (isValTest) {
+            // Read live WS clients and search context from the val test entry.
+            int parentID = 0;
+            std::string svModelName;
+            int         svTrialIdx   = -1;
+            int         svAnchorID   = 0;
+            {
+                std::lock_guard lk(m_networksMu);
+                auto it = m_networks.find(p.netID);
+                if (it != m_networks.end()) {
+                    parentID    = it->second.parentNetID;
+                    svModelName = it->second.searchModelName;
+                    svTrialIdx  = it->second.searchTrialIdx;
+                    svAnchorID  = it->second.searchAnchorID;
+                }
+            }
+            std::set<crow::websocket::connection*> liveClients;
+            {
+                std::lock_guard lk(m_networksMu);
+                auto it = m_networks.find(parentID);
+                if (it != m_networks.end()) liveClients = it->second.wsClients;
+                // For search val tests also include the anchor's WS subscribers.
+                if (svAnchorID > 0) {
+                    auto ait = m_networks.find(svAnchorID);
+                    if (ait != m_networks.end())
+                        for (auto* c : ait->second.wsClients) liveClients.insert(c);
+                }
+            }
+
+            if (success) {
+                try {
+                    json vmsg;
+                    // For search val tests use the anchor netID so subscribers see it.
+                    int reportID = svAnchorID > 0 ? svAnchorID : parentID;
+                    if (categorical) {
+                        std::string predFile = valFile + ".pred.csv";
+                        auto cm = DatasetAnalyzer::computeConfusion(valFile, predFile, hasHeader);
+                        json cmj = cm.toJSON();
+                        vmsg = {{"type","confusionMatrix"},{"netID",reportID},
+                                {"confusion",cmj},{"valRows",p.numInputRows}};
+                        if (svModelName.empty())
+                            updateRun(runID, [&](TrainingRun& r){ r.confusionMatrix = cmj; });
+                    } else {
+                        std::string predFile = valFile + ".pred.csv";
+                        auto rm = DatasetAnalyzer::computeRegressionMetrics(valFile, predFile, hasHeader);
+                        vmsg = {{"type","validationStats"},{"netID",reportID},
+                                {"valRows",p.numInputRows},
+                                {"correct",p.percentFactsCorrect},
+                                {"mse",p.meanSumSquaredError},
+                                {"mae",p.mae},
+                                {"rmse",p.rmse},
+                                {"r2",rm.r2},
+                                {"spearman",rm.spearman}};
+                    }
+                    std::string payload = vmsg.dump();
+                    for (auto* conn : liveClients)
+                        try { conn->send_text(payload); } catch (...) {}
+                } catch (const std::exception& e) {
+                    logLine("validation", std::string("error: ") + e.what());
+                }
+            }
+            {
+                std::lock_guard lk(m_networksMu);
+                m_networks.erase(p.netID);   // val test entry
+                m_networks.erase(parentID);  // training entry (kept alive until now)
+            }
+            // For search val tests advance the search using the validation packet —
+            // p.percentFactsCorrect here is the validation accuracy, not training accuracy.
+            if (!svModelName.empty())
+                advanceSearch(svModelName, svTrialIdx, p, success);
+            return;
+        }
+
+        // ── Training job completed ────────────────────────────────────────────
+
+        // Search trials: delegate to advanceSearch, optionally via a validation test.
+        if (!searchModelName.empty()) {
+            // If a validation file is set and training succeeded, run validation
+            // first so the score used for model selection is the val score.
+            bool willValidate = !valFile.empty() && success;
+            if (willValidate) {
+                int trainNetID = p.netID;
+                int valNetID   = m_nextNetID.fetch_add(1, std::memory_order_relaxed);
+                std::string predRel = (valFile.size() > m_cfg.mountPoint.size()
+                                       ? valFile.substr(m_cfg.mountPoint.size())
+                                       : valFile) + ".pred.csv";
+                std::string failRel = (valFile.size() > m_cfg.mountPoint.size()
+                                       ? valFile.substr(m_cfg.mountPoint.size())
+                                       : valFile) + ".fail.csv";
+                std::string valRel  = (valFile.size() > m_cfg.mountPoint.size()
+                                       ? valFile.substr(m_cfg.mountPoint.size())
+                                       : valFile);
+                {
+                    std::lock_guard lk(m_networksMu);
+                    auto& vi             = m_networks[valNetID];
+                    vi.nnsdHost          = nnsdHost;
+                    vi.valFile           = valFile;
+                    vi.mtxfile           = mtxfile;
+                    vi.gtFirst           = gtFirst;
+                    vi.hasHeader         = hasHeader;
+                    vi.categorical       = categorical;
+                    vi.isValTest         = true;
+                    vi.parentNetID       = trainNetID;
+                    vi.searchModelName   = searchModelName;
+                    vi.searchAnchorID    = searchAnchorID;
+                    vi.searchTrialIdx    = searchTrialIdx;
+                }
+                try {
+                    auto c = makeClient(nnsdHost);
+                    Packet ack = c->test(valNetID, valRel, mtxfile, predRel, failRel,
+                                         0.1f, hasHeader, gtFirst, categorical, true);
+                    if (ack.ccode != 0) {
+                        logLine("search-val", "TEST_PACKET rejected ccode=" + std::to_string(ack.ccode));
+                        std::lock_guard lk(m_networksMu);
+                        m_networks.erase(valNetID);
+                        m_networks.erase(trainNetID);
+                        advanceSearch(searchModelName, searchTrialIdx, p, true);
+                    }
+                } catch (const std::exception& e) {
+                    logLine("search-val", std::string("error: ") + e.what());
+                    std::lock_guard lk(m_networksMu);
+                    m_networks.erase(valNetID);
+                    m_networks.erase(trainNetID);
+                    advanceSearch(searchModelName, searchTrialIdx, p, true);
+                }
+            } else {
+                std::lock_guard lk(m_networksMu);
+                m_networks.erase(p.netID);
+                // Release mutex before calling advanceSearch (which may acquire m_searchMu)
+            }
+            if (!willValidate)
+                advanceSearch(searchModelName, searchTrialIdx, p, success);
+            return;
+        }
+
+        if (runID > 0) {
+            updateRun(runID, [&](TrainingRun& r) {
+                r.endTime       = nowISO();
+                r.finalAccuracy = p.percentFactsCorrect;
+                r.passes        = p.numberOfPasses;
+                r.success       = success;
+            });
+        }
+
+        // Update named-model registry.
+        std::string modelNameLocal;
+        {
+            std::lock_guard lk(m_networksMu);
+            auto it = m_networks.find(p.netID);
+            if (it != m_networks.end())
+                modelNameLocal = it->second.modelName;
+        }
+        if (!modelNameLocal.empty()) {
+            m_models.update(modelNameLocal, [&](ModelEntry& m) {
+                m.trained       = success;
+                m.lastAccuracy  = p.percentFactsCorrect;
+                m.lastTrainDate = nowISO();
+            });
+            m_models.save();
+        }
+
+        // Unblock any predict/run handler waiting on this netID.
+        {
+            std::shared_ptr<RunWaiter> waiter;
+            {
+                std::lock_guard lk(m_runWaitersMu);
+                auto wit = m_runWaiters.find(p.netID);
+                if (wit != m_runWaiters.end()) {
+                    waiter = wit->second;
+                    m_runWaiters.erase(wit);
+                }
+            }
+            if (waiter) {
+                {
+                    std::lock_guard wlk(waiter->mu);
+                    waiter->done       = true;
+                    waiter->success    = success;
+                    waiter->pctCorrect = p.percentFactsCorrect;
+                    waiter->mse        = p.meanSumSquaredError;
+                    waiter->numRows    = p.numInputRows;
+                }
+                waiter->cv.notify_all();
+            }
+        }
+
+        // If validation will run, keep the training entry alive in m_networks so
+        // late-connecting WS clients (who subscribe after training completes) are
+        // added to its wsClients by onopen and picked up when val results arrive.
+        // Otherwise erase it now.
+        bool willValidate = !valFile.empty() && success && !cancelled;
+        if (!willValidate) {
+            std::lock_guard lk(m_networksMu);
+            m_networks.erase(p.netID);
+        }
+
+        if (willValidate) {
+            int trainNetID = p.netID;
+            int valNetID   = m_nextNetID.fetch_add(1, std::memory_order_relaxed);
+            std::string predRel = valFile + ".pred.csv";
+            std::string failRel = valFile + ".fail.csv";
+            std::string valRel  = valFile;
+            if (valRel.size()  > m_cfg.mountPoint.size()) valRel  = valRel.substr(m_cfg.mountPoint.size());
+            if (predRel.size() > m_cfg.mountPoint.size()) predRel = predRel.substr(m_cfg.mountPoint.size());
+            if (failRel.size() > m_cfg.mountPoint.size()) failRel = failRel.substr(m_cfg.mountPoint.size());
+
+            {
+                std::lock_guard lk(m_networksMu);
+                auto& vi         = m_networks[valNetID];
+                vi.nnsdHost      = nnsdHost;
+                vi.valFile       = valFile;
+                vi.mtxfile       = mtxfile;
+                vi.gtFirst       = gtFirst;
+                vi.hasHeader     = hasHeader;
+                vi.categorical   = categorical;
+                vi.runID         = runID;
+                vi.isValTest     = true;
+                vi.parentNetID   = trainNetID;  // val handler reads live clients from here
+            }
+            try {
+                auto c = makeClient(nnsdHost);
+                Packet ack = c->test(valNetID, valRel, mtxfile, predRel, failRel,
+                                     0.1f, hasHeader, gtFirst, categorical, true);
+                if (ack.ccode != 0) {
+                    logLine("validation", "TEST_PACKET rejected ccode=" + std::to_string(ack.ccode));
+                    std::lock_guard lk(m_networksMu);
+                    m_networks.erase(valNetID);
+                    m_networks.erase(trainNetID);
+                }
+            } catch (const std::exception& e) {
+                logLine("validation", std::string("error sending test: ") + e.what());
+                std::lock_guard lk(m_networksMu);
+                m_networks.erase(valNetID);
+                m_networks.erase(trainNetID);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON response helper
+// ---------------------------------------------------------------------------
+
+static crow::response jsonResp(int status, const json& body) {
+    crow::response res(status, body.dump());
+    res.set_header("Content-Type", "application/json");
+    return res;
+}
+
+static std::string ccodeStr(int cc) {
+    switch (cc) {
+        case 0:  return "OK";
+        case 1:  return "file open error";
+        case 2:  return "file read error";
+        case 3:  return "file write error";
+        case 4:  return "file not found";
+        case 8:  return "packet validation error";
+        case 16: return "network already processing";
+        case 32: return "packet type error";
+        default: return "error (ccode=" + std::to_string(cc) + ")";
+    }
+}
+
+// Returns the packet's status string, falling back to a ccode description.
+static std::string packetStatus(const Packet& p) {
+    return p.status.empty() ? ccodeStr(p.ccode) : p.status;
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+static std::string readFile(const std::string& path) {
+    std::ifstream f(path);
+    if (!f) return {};
+    return std::string(std::istreambuf_iterator<char>(f), {});
+}
+
+// ---------------------------------------------------------------------------
+// Auth helpers
+// ---------------------------------------------------------------------------
+
+// Pass-through tenant used when tenants.json is absent (open / single-tenant mode).
+static const Tenant s_openTenant{
+    .id       = "",
+    .name     = "open",
+    .apiKey   = "",
+    .dataRoot = "",
+    .maxConcurrentJobs = 999,
+    .isAdmin  = true
+};
+
+std::optional<crow::response>
+HttpServer::checkAuth(const crow::request& req, const Tenant*& tenant) const {
+    if (m_tenants.empty()) {
+        tenant = &s_openTenant;
+        return std::nullopt;
+    }
+    auto auth = req.get_header_value("Authorization");
+    if (auth.size() < 8 || auth.substr(0, 7) != "Bearer ") {
+        return jsonResp(401, {{"error", "Authorization: Bearer <api-key> required"}});
+    }
+    tenant = m_tenants.authenticate(auth.substr(7));
+    if (!tenant)
+        return jsonResp(401, {{"error", "invalid API key"}});
+    return std::nullopt;
+}
+
+std::string HttpServer::tenantPath(const Tenant& tenant,
+                                    const std::string& userPath) const {
+    // Normalize userPath: collapse . and .. without escaping root
+    std::vector<std::string> parts;
+    std::istringstream ss(userPath);
+    std::string seg;
+    while (std::getline(ss, seg, '/')) {
+        if (seg.empty() || seg == ".") continue;
+        if (seg == "..") { if (!parts.empty()) parts.pop_back(); }
+        else parts.push_back(seg);
+    }
+    std::string clean;
+    for (auto& p : parts) { clean += '/'; clean += p; }
+    if (clean.empty()) clean = "/";
+
+    if (tenant.dataRoot.empty()) return clean;
+    return tenant.dataRoot + clean;
+}
+
+// ---------------------------------------------------------------------------
+// Route setup
+// ---------------------------------------------------------------------------
+
+void HttpServer::setupRoutes(CrowApp& app) {
+
+    // ── GET / ─────────────────────────────────────────────────────────────────
+    // Serves the built-in dashboard when httpUIEnabled = true (default).
+    // Set httpUIEnabled = false (or NNSD_UI_ENABLED=false) for pure API-server
+    // deployments where the customer website provides its own frontend.
+    CROW_ROUTE(app, "/")
+    ([this]() -> crow::response {
+        if (!m_cfg.httpUIEnabled) {
+            crow::response res(200,
+                R"({"service":"nnsd_client","mode":"api-only",)"
+                R"("hint":"set httpUIEnabled=true to enable the built-in dashboard"})");
+            res.set_header("Content-Type", "application/json");
+            return res;
+        }
+        std::string html = readFile(binaryDir() + "/www/index.html");
+        if (html.empty())
+            return crow::response(404,
+                "UI not found — place www/index.html next to the binary.");
+        crow::response res(200, html);
+        res.set_header("Content-Type", "text/html; charset=utf-8");
+        return res;
+    });
+
+    // ── GET /api/servers ─────────────────────────────────────────────────────
+    // Probe every configured nnsd server and return their metrics, sorted by score.
+    CROW_ROUTE(app, "/api/servers").methods("GET"_method)
+    ([this](const crow::request& req) {
+        const Tenant* tenant;
+        if (auto err = checkAuth(req, tenant)) return std::move(*err);
+        json arr = json::array();
+        for (const auto& host : m_registry.all()) {
+            json s;
+            s["host"] = host;
+            try {
+                NnsdClient probe(host, m_cfg.serverPort, m_cfg.localInterface);
+                Packet r = probe.coef();
+                s["reachable"]      = true;
+                s["loadAvg"]        = r.loadAvg;
+                s["cpuCount"]       = r.cpuCount;
+                s["memAvailableKB"] = r.memFree;
+                s["activeNetworks"] = r.activeNetworks;
+                s["gpuCount"]       = r.gpuCount;
+                s["gpuVramFreeMB"]  = r.gpuVramFreeMB;
+                s["gpuUtilPct"]     = r.gpuUtilPct;
+                s["gpuComputeSM"]   = r.gpuComputeSM;
+                s["score"]          = serverScore(r);
+                if (!r.perGpuStats.empty()) {
+                    json gpuArr = json::array();
+                    for (const auto& g : r.perGpuStats) {
+                        gpuArr.push_back({
+                            {"index",      g.index},
+                            {"vramFreeMB", g.vramFreeMB},
+                            {"utilPct",    g.utilPct},
+                            {"computeSM",  g.computeSM},
+                            {"score", gpuUnitScore(g.vramFreeMB, g.utilPct)}
+                        });
+                    }
+                    s["gpus"] = std::move(gpuArr);
+                }
+            } catch (...) {
+                s["reachable"] = false;
+                s["score"]     = 1e9f;
+            }
+            arr.push_back(s);
+        }
+        std::sort(arr.begin(), arr.end(), [](const json& a, const json& b) {
+            bool ra = a.value("reachable", false);
+            bool rb = b.value("reachable", false);
+            if (ra != rb) return ra > rb;   // reachable first
+            return a.value("score", 1e9f) < b.value("score", 1e9f);
+        });
+        return jsonResp(200, arr);
+    });
+
+    // ── POST /api/servers/register ───────────────────────────────────────────
+    // Body: {"host": "192.168.1.200"}  — admin only
+    CROW_ROUTE(app, "/api/servers/register").methods("POST"_method)
+    ([this](const crow::request& req) {
+        const Tenant* tenant;
+        if (auto err = checkAuth(req, tenant)) return std::move(*err);
+        if (!tenant->isAdmin)
+            return jsonResp(403, {{"error", "admin access required"}});
+        std::string host;
+        try { host = json::parse(req.body).value("host", ""); } catch (...) {}
+        if (host.empty())
+            return jsonResp(400, {{"error", "host required"}});
+        bool added = m_registry.add(host);
+        m_registry.save(binaryDir() + "/servers.json");
+        return jsonResp(added ? 200 : 200,
+            {{"host", host}, {"added", added},
+             {"message", added ? "registered" : "already registered"}});
+    });
+
+    // ── POST /api/servers/deregister ─────────────────────────────────────────
+    // Body: {"host": "192.168.1.200"}  — admin only
+    CROW_ROUTE(app, "/api/servers/deregister").methods("POST"_method)
+    ([this](const crow::request& req) {
+        const Tenant* tenant;
+        if (auto err = checkAuth(req, tenant)) return std::move(*err);
+        if (!tenant->isAdmin)
+            return jsonResp(403, {{"error", "admin access required"}});
+        std::string host;
+        try { host = json::parse(req.body).value("host", ""); } catch (...) {}
+        if (host.empty())
+            return jsonResp(400, {{"error", "host required"}});
+        bool removed = m_registry.remove(host);
+        if (removed) m_registry.save(binaryDir() + "/servers.json");
+        return jsonResp(removed ? 200 : 404,
+            {{"host", host}, {"removed", removed},
+             {"message", removed ? "deregistered" : "not found"}});
+    });
+
+    // ── GET /api/networks ────────────────────────────────────────────────────
+    // List all networks currently tracked by this gateway.
+    CROW_ROUTE(app, "/api/networks").methods("GET"_method)
+    ([this](const crow::request& req) {
+        const Tenant* tenant;
+        if (auto err = checkAuth(req, tenant)) return std::move(*err);
+        json arr = json::array();
+        std::lock_guard lock(m_networksMu);
+        for (auto& [netID, info] : m_networks) {
+            // Non-admin tenants only see their own networks.
+            if (!tenant->isAdmin && info.tenantId != tenant->id) continue;
+            arr.push_back({
+                {"netID",     netID},
+                {"server",    info.nnsdHost},
+                {"wsClients", static_cast<int>(info.wsClients.size())}
+            });
+        }
+        return jsonResp(200, arr);
+    });
+
+    // ── POST /api/train ───────────────────────────────────────────────────────
+    CROW_ROUTE(app, "/api/train").methods("POST"_method)
+    ([this](const crow::request& req) {
+        const Tenant* tenant;
+        if (auto err = checkAuth(req, tenant)) return std::move(*err);
+        return handleTrainOrRetrain(req, /*retrain=*/false, *tenant);
+    });
+
+    // ── POST /api/retrain ─────────────────────────────────────────────────────
+    CROW_ROUTE(app, "/api/retrain").methods("POST"_method)
+    ([this](const crow::request& req) {
+        const Tenant* tenant;
+        if (auto err = checkAuth(req, tenant)) return std::move(*err);
+        return handleTrainOrRetrain(req, /*retrain=*/true, *tenant);
+    });
+
+    // ── POST /api/analyze ─────────────────────────────────────────────────────
+    // Analyze a dataset: class distribution, conflicts, constant features.
+    CROW_ROUTE(app, "/api/analyze").methods("POST"_method)
+    ([this](const crow::request& req) {
+        const Tenant* tenant;
+        if (auto err = checkAuth(req, tenant)) return std::move(*err);
+        return handleAnalyze(req, *tenant);
+    });
+
+    // ── GET /api/files ────────────────────────────────────────────────────────
+    // Browse the nnsd data directory. ?dir= is relative to mountPoint.
+    // Returns {dirs:[…], files:[…]} each item {name, path}.
+    CROW_ROUTE(app, "/api/files").methods("GET"_method)
+    ([this](const crow::request& req) {
+        namespace fs = std::filesystem;
+        std::string rel = req.url_params.get("dir") ? req.url_params.get("dir") : "";
+        // Strip leading slashes: fs::path treats them as absolute, replacing base entirely
+        while (!rel.empty() && rel[0] == '/')
+            rel = rel.substr(1);
+        fs::path base = fs::canonical(m_cfg.mountPoint);
+        fs::path target = fs::weakly_canonical(base / rel);
+        // Reject traversal outside mount point
+        auto baseStr   = base.string();
+        auto targetStr = target.string();
+        if (targetStr.substr(0, baseStr.size()) != baseStr)
+            return jsonResp(403, {{"error", "path outside data directory"}});
+        if (!fs::is_directory(target))
+            return jsonResp(400, {{"error", "not a directory"}});
+
+        json dirs  = json::array();
+        json files = json::array();
+        std::error_code ec;
+        for (auto& entry : fs::directory_iterator(target, ec)) {
+            std::string name = entry.path().filename().string();
+            if (name.empty() || name[0] == '.') continue;  // skip hidden
+            // path relative to mountPoint, with leading slash
+            std::string relPath = "/" + fs::relative(entry.path(), base).string();
+            if (entry.is_directory())
+                dirs.push_back({{"name", name}, {"path", relPath}});
+            else
+                files.push_back({{"name", name}, {"path", relPath}});
+        }
+        // Sort alphabetically
+        auto byName = [](const json& a, const json& b){
+            return a["name"].get<std::string>() < b["name"].get<std::string>();
+        };
+        std::sort(dirs.begin(),  dirs.end(),  byName);
+        std::sort(files.begin(), files.end(), byName);
+
+        std::string parentRel = "";
+        if (target != base) {
+            fs::path parent = fs::relative(target.parent_path(), base);
+            parentRel = "/" + (parent == "." ? "" : parent.string());
+        }
+        json resp;
+        resp["dirs"]    = dirs;
+        resp["files"]   = files;
+        std::string relCurrent = fs::relative(target, base).string();
+        resp["current"] = (relCurrent == ".") ? "/" : "/" + relCurrent;
+        resp["parent"]  = (target != base) ? json(parentRel) : json(nullptr);
+        return jsonResp(200, resp);
+    });
+
+    // ── POST /api/prepare ─────────────────────────────────────────────────────
+    // Preprocess a dataset (rebalance, remove constants, PCA, val split).
+    CROW_ROUTE(app, "/api/prepare").methods("POST"_method)
+    ([this](const crow::request& req) {
+        const Tenant* tenant;
+        if (auto err = checkAuth(req, tenant)) return std::move(*err);
+        return handlePrepare(req, *tenant);
+    });
+
+    // ── GET /api/history ──────────────────────────────────────────────────────
+    CROW_ROUTE(app, "/api/history").methods("GET"_method)
+    ([this](const crow::request& req) {
+        const Tenant* tenant;
+        if (auto err = checkAuth(req, tenant)) return std::move(*err);
+        std::lock_guard lk(m_historyMu);
+        json arr = json::array();
+        // Return most recent first; non-admin sees only their own runs.
+        for (int i = (int)m_history.size() - 1; i >= 0; i--) {
+            const auto& r = m_history[i];
+            if (!tenant->isAdmin && r.tenantId != tenant->id) continue;
+            arr.push_back(r.toJSON());
+        }
+        return jsonResp(200, arr);
+    });
+
+    // ── POST /api/cancel ─────────────────────────────────────────────────────
+    // Also accept body-based cancel (in addition to /api/cancel/<int>)
+    CROW_ROUTE(app, "/api/cancel").methods("POST"_method)
+    ([this](const crow::request& req) {
+        const Tenant* tenant;
+        if (auto err = checkAuth(req, tenant)) return std::move(*err);
+        int netID = 0;
+        try { auto b = json::parse(req.body); netID = b.value("netID", 0); } catch (...) {}
+        if (netID <= 0) return jsonResp(400, {{"error", "netID required"}});
+        std::string host;
+        {
+            std::lock_guard lock(m_networksMu);
+            auto it = m_networks.find(netID);
+            if (it == m_networks.end())
+                return jsonResp(404, {{"error", "network not found"}});
+            if (!tenant->isAdmin && it->second.tenantId != tenant->id)
+                return jsonResp(403, {{"error", "network belongs to another tenant"}});
+            it->second.cancelled = true;
+            host = it->second.nnsdHost;
+        }
+        try {
+            auto c = makeClient(host);
+            Packet r = c->cancel(netID);
+            if (r.ccode != 0) {
+                // nnsd doesn't know this network — remove stale entry
+                std::lock_guard lk(m_networksMu);
+                m_networks.erase(netID);
+            }
+            return jsonResp(200, {{"ccode", r.ccode}, {"status", packetStatus(r)}});
+        } catch (const std::exception& e) {
+            return jsonResp(502, {{"error", e.what()}});
+        }
+    });
+
+    // ── POST /api/test ────────────────────────────────────────────────────────
+    CROW_ROUTE(app, "/api/test").methods("POST"_method)
+    ([this](const crow::request& req) {
+        const Tenant* tenant;
+        if (auto err = checkAuth(req, tenant)) return std::move(*err);
+        return handleTest(req, *tenant);
+    });
+
+    // ── POST /api/run ─────────────────────────────────────────────────────────
+    CROW_ROUTE(app, "/api/run").methods("POST"_method)
+    ([this](const crow::request& req) {
+        const Tenant* tenant;
+        if (auto err = checkAuth(req, tenant)) return std::move(*err);
+        return handleRun(req, *tenant);
+    });
+
+    // ── POST /api/cancel/<netID> ──────────────────────────────────────────────
+    CROW_ROUTE(app, "/api/cancel/<int>").methods("POST"_method)
+    ([this](const crow::request& req, int netID) {
+        const Tenant* tenant;
+        if (auto err = checkAuth(req, tenant)) return std::move(*err);
+        std::string host;
+        {
+            std::lock_guard lock(m_networksMu);
+            auto it = m_networks.find(netID);
+            if (it == m_networks.end())
+                return jsonResp(404, {{"error", "network not found"}});
+            if (!tenant->isAdmin && it->second.tenantId != tenant->id)
+                return jsonResp(403, {{"error", "network belongs to another tenant"}});
+            it->second.cancelled = true;
+            host = it->second.nnsdHost;
+        }
+        try {
+            auto c = makeClient(host);
+            Packet r = c->cancel(netID);
+            if (r.ccode != 0) {
+                // nnsd doesn't know this network — remove stale entry
+                std::lock_guard lk(m_networksMu);
+                m_networks.erase(netID);
+            }
+            return jsonResp(200, {{"ccode", r.ccode}, {"status", packetStatus(r)}});
+        } catch (const std::exception& e) {
+            return jsonResp(502, {{"error", e.what()}});
+        }
+    });
+
+    // ── POST /api/nudge/<netID> ───────────────────────────────────────────────
+    CROW_ROUTE(app, "/api/nudge/<int>").methods("POST"_method)
+    ([this](const crow::request& req, int netID) {
+        const Tenant* tenant;
+        if (auto err = checkAuth(req, tenant)) return std::move(*err);
+        std::string host;
+        {
+            std::lock_guard lock(m_networksMu);
+            auto it = m_networks.find(netID);
+            if (it == m_networks.end())
+                return jsonResp(404, {{"error", "network not found"}});
+            if (!tenant->isAdmin && it->second.tenantId != tenant->id)
+                return jsonResp(403, {{"error", "network belongs to another tenant"}});
+            host = it->second.nnsdHost;
+        }
+        float amount = 0.1f;
+        try {
+            auto body = json::parse(req.body);
+            amount = body.value("nudgeAmount", 0.1f);
+        } catch (...) {}
+        try {
+            auto c = makeClient(host);
+            Packet r = c->nudge(netID, amount);
+            return jsonResp(200, {{"ccode", r.ccode}, {"status", packetStatus(r)}});
+        } catch (const std::exception& e) {
+            return jsonResp(502, {{"error", e.what()}});
+        }
+    });
+
+    // ── POST /api/shutdown ─────────────────────────────────────────────────────
+    // Body: {"host": "192.168.1.100"}  — admin only
+    CROW_ROUTE(app, "/api/shutdown").methods("POST"_method)
+    ([this](const crow::request& req) {
+        const Tenant* tenant;
+        if (auto err = checkAuth(req, tenant)) return std::move(*err);
+        if (!tenant->isAdmin)
+            return jsonResp(403, {{"error", "admin access required"}});
+        std::string host;
+        try {
+            auto body = json::parse(req.body);
+            host = body.value("host", "");
+        } catch (...) {}
+        if (host.empty())
+            return jsonResp(400, {{"error", "host required in body"}});
+        try {
+            auto c = makeClient(host);
+            Packet r = c->shutdown();
+            return jsonResp(200, {{"ccode", r.ccode}, {"status", packetStatus(r)}});
+        } catch (const std::exception& e) {
+            return jsonResp(502, {{"error", e.what()}});
+        }
+    });
+
+    // ── WS /ws/<netID> ────────────────────────────────────────────────────────
+    // Web clients connect here to receive STATS / NETFINISHED / ERROR packets
+    // as JSON text frames for one specific network.
+    //
+    // The netID is extracted in onaccept (which has the full HTTP request) and
+    // stored as the connection's userdata so onopen/onclose can retrieve it.
+    CROW_ROUTE(app, "/ws/<int>")
+        .websocket(&app)
+        .onaccept([this](const crow::request& req, void** userdata) -> bool {
+            // Authenticate via ?key=<api-key> query parameter
+            if (!m_tenants.empty()) {
+                const char* key = req.url_params.get("key");
+                if (!key) return false;
+                if (!m_tenants.authenticate(key)) return false;
+            }
+            // Extract netID from URL e.g. "/ws/42"
+            const std::string& url = req.url;
+            int netID = -1;
+            try {
+                size_t pos = url.rfind('/');
+                if (pos != std::string::npos)
+                    netID = std::stoi(url.substr(pos + 1));
+            } catch (...) {}
+            if (netID <= 0) return false;  // reject invalid
+            *userdata = reinterpret_cast<void*>(static_cast<intptr_t>(netID));
+            return true;
+        })
+        .onopen([this](crow::websocket::connection& conn) {
+            int netID = static_cast<int>(
+                reinterpret_cast<intptr_t>(conn.userdata()));
+            std::vector<Packet> replay;
+            {
+                std::lock_guard lock(m_networksMu);
+                auto& info = m_networks[netID];
+                info.wsClients.insert(&conn);
+                m_connNetID[&conn] = netID;
+                replay = info.packetBuffer;
+            }
+            // Replay any packets that arrived before this client connected.
+            for (const auto& pkt : replay)
+                conn.send_text(pkt.toJSON());
+            logLine("ws", "client connected to /ws/" + std::to_string(netID) +
+                      " (replayed " + std::to_string(replay.size()) + " packets)");
+        })
+        .onclose([this](crow::websocket::connection& conn,
+                        const std::string& /*reason*/) {
+            std::lock_guard lock(m_networksMu);
+            auto cit = m_connNetID.find(&conn);
+            if (cit != m_connNetID.end()) {
+                int netID = cit->second;
+                auto nit = m_networks.find(netID);
+                if (nit != m_networks.end())
+                    nit->second.wsClients.erase(&conn);
+                m_connNetID.erase(cit);
+                logLine("ws", "client disconnected from /ws/" + std::to_string(netID));
+            }
+        })
+        .onmessage([](crow::websocket::connection& /*conn*/,
+                      const std::string& /*data*/, bool /*is_binary*/) {
+            // All commands go through REST; WS is receive-only for clients.
+        });
+
+    // ── Named-model API ───────────────────────────────────────────────────────
+    // Domain-specific sites call these endpoints without knowing about netIDs,
+    // neuron architecture, file paths, or hyperparameters.
+
+    // GET /api/models — list all registered models with status.
+    CROW_ROUTE(app, "/api/models").methods("GET"_method)
+    ([this](const crow::request& req) {
+        const Tenant* tenant;
+        if (auto err = checkAuth(req, tenant)) return std::move(*err);
+        json arr = json::array();
+        for (const auto& m : m_models.all(tenant->id, tenant->isAdmin))
+            arr.push_back(m.toJSON());
+        return jsonResp(200, arr);
+    });
+
+    // POST /api/models/<name>/train — train (or retrain) a named model.
+    CROW_ROUTE(app, "/api/models/<str>/train").methods("POST"_method)
+    ([this](const crow::request& req, const std::string& name) {
+        const Tenant* tenant;
+        if (auto err = checkAuth(req, tenant)) return std::move(*err);
+        return handleModelTrain(name, req, *tenant);
+    });
+
+    // POST /api/models/<name>/predict — synchronous inference.
+    // Body: {"rows": [[f0,f1,...], ...]}
+    // Returns: {"predictions": [{"class": 0}, ...]}
+    CROW_ROUTE(app, "/api/models/<str>/predict").methods("POST"_method)
+    ([this](const crow::request& req, const std::string& name) {
+        const Tenant* tenant;
+        if (auto err = checkAuth(req, tenant)) return std::move(*err);
+        return handleModelPredict(name, req, *tenant);
+    });
+
+    // GET /api/models/<name>/history — per-model training history from sts CSV.
+    CROW_ROUTE(app, "/api/models/<str>/history").methods("GET"_method)
+    ([this](const crow::request& req, const std::string& name) {
+        const Tenant* tenant;
+        if (auto err = checkAuth(req, tenant)) return std::move(*err);
+        return handleModelHistory(name, *tenant);
+    });
+
+    // DELETE /api/models/<name> — remove model from registry (admin only).
+    CROW_ROUTE(app, "/api/models/<str>").methods("DELETE"_method)
+    ([this](const crow::request& req, const std::string& name) {
+        const Tenant* tenant;
+        if (auto err = checkAuth(req, tenant)) return std::move(*err);
+        if (!tenant->isAdmin)
+            return jsonResp(403, {{"error", "admin only"}});
+        m_models.remove(name);
+        m_models.save();
+        return jsonResp(200, {{"status", "removed"}, {"name", name}});
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Route handler implementations
+// ---------------------------------------------------------------------------
+
+crow::response HttpServer::handleTrainOrRetrain(const crow::request& req, bool retrain,
+                                                  const Tenant& tenant) {
+    json body;
+    try { body = json::parse(req.body); }
+    catch (...) { return jsonResp(400, {{"error", "invalid JSON body"}}); }
+
+    // netID: if not provided (or 0) the server allocates a unique one.
+    // Admin tenants may specify an explicit netID (e.g. for retrain).
+    int netID = body.value("netID", 0);
+    if (netID <= 0) {
+        netID = m_nextNetID.fetch_add(1, std::memory_order_relaxed);
+    } else if (!tenant.isAdmin) {
+        return jsonResp(403, {{"error", "only admin tenants may specify netID"}});
+    }
+
+    std::vector<int> neurons;
+    if (body.contains("neurons") && body["neurons"].is_array())
+        neurons = body["neurons"].get<std::vector<int>>();
+    if (neurons.empty())
+        return jsonResp(400, {{"error", "neurons array required"}});
+
+    std::string infileRel = tenantPath(tenant, body.value("infile",  ""));
+    std::string mtxfile   = tenantPath(tenant, body.value("mtxfile", ""));
+
+    bool gtFirst    = body.value("groundTruthFirst",  false);
+    bool hasHeader  = body.value("inputFileHasHeader", false);
+    bool categorical = body.value("categoricalOutput", false);
+    int  nOut       = neurons.empty() ? 1 : neurons.back();
+
+    // ── Optional preprocessing ────────────────────────────────────────────
+    PrepareResult prep;
+    std::string trainInfile = infileRel;  // may be replaced by preprocessed file
+
+    if (body.contains("preprocess")) {
+        auto& pj = body["preprocess"];
+        PrepareOptions opts;
+        opts.rebalance              = pj.value("rebalance",              false);
+        opts.removeConstantFeatures = pj.value("removeConstantFeatures", false);
+        opts.pcaComponents          = pj.value("pcaComponents",          0);
+        opts.valSplitFraction       = pj.value("valSplitFraction",       0.0f);
+        opts.seed                   = pj.value("seed",                   42);
+
+        if (opts.rebalance || opts.removeConstantFeatures ||
+            opts.pcaComponents > 0 || opts.valSplitFraction > 0.0f) {
+
+            DatasetAnalyzer da;
+            if (!da.load(m_cfg.mountPoint, infileRel,
+                         gtFirst, hasHeader, categorical, nOut)) {
+                return jsonResp(400, {{"error", "preprocess load failed: " + da.error()}});
+            }
+            prep = da.prepare(m_cfg.mountPoint, infileRel, opts);
+            if (!prep.ok())
+                return jsonResp(500, {{"error", "preprocess failed: " + prep.error}});
+
+            // Use the prepared training file relative to mountPoint
+            if (prep.trainFile.size() > m_cfg.mountPoint.size())
+                trainInfile = prep.trainFile.substr(m_cfg.mountPoint.size());
+            else
+                trainInfile = prep.trainFile;
+        }
+    }
+
+    std::string host = selectServer();
+    if (host.empty())
+        return jsonResp(503, {{"error", "no nnsd servers available"}});
+
+    // Record run in history
+    TrainingRun run;
+    run.startTime    = nowISO();
+    run.netID        = netID;
+    run.server       = host;
+    run.infile       = trainInfile;
+    run.mtxfile      = mtxfile;
+    run.neurons      = neurons;
+    run.useAdam      = body.value("useAdam", false);
+    run.learningRate = body.value("learningRate", 0.001f);
+    // Explicit validation file (from request body) takes priority over a split file.
+    {
+        std::string explicitVal = body.value("validationFile", "");
+        if (!explicitVal.empty())
+            prep.valFile = m_cfg.mountPoint + explicitVal;
+    }
+
+    run.valFile      = prep.valFile;
+    run.tenantId     = tenant.id;
+    int runID = addRun(run);
+
+    // Register before dispatching so async callbacks are routed.
+    {
+        std::lock_guard lock(m_networksMu);
+        auto& info      = m_networks[netID];
+        info.nnsdHost   = host;
+        info.valFile    = prep.valFile;
+        info.pcaFile    = prep.pcaFile;
+        info.infileRel  = infileRel;
+        info.mtxfile    = mtxfile;
+        info.gtFirst    = gtFirst;
+        info.hasHeader  = hasHeader;
+        info.categorical = categorical;
+        info.nOut       = nOut;
+        info.runID      = runID;
+        info.tenantId   = tenant.id;
+    }
+
+    try {
+        auto c = makeClient(host);
+
+        const std::string outfile = tenantPath(tenant, body.value("outfile", ""));
+        const std::string stsfile = tenantPath(tenant, body.value("stsfile", ""));
+
+        Packet r = retrain
+            ? c->retrain(netID, neurons,
+                trainInfile,
+                mtxfile,
+                outfile,
+                stsfile,
+                body.value("learningRate",              0.001f),
+                body.value("momentum",                  0.9f),
+                body.value("trainingTolerance",         0.1f),
+                body.value("trainingSuccessPercentage", 95.0f),
+                body.value("nudgeAmount",               0.0f),
+                hasHeader,
+                gtFirst,
+                categorical,
+                body.value("activationFunction",        0),
+                body.value("weightDecay",               0.0f),
+                body.value("dropoutRate",               0.0f),
+                body.value("useAdam",                   false),
+                body.value("adamBeta1",                 0.9f),
+                body.value("adamBeta2",                 0.999f),
+                body.value("adamEpsilon",               1e-8f),
+                static_cast<long>(body.value("trainingTimeout", 0)))
+            : c->train(netID, neurons,
+                trainInfile,
+                mtxfile,
+                outfile,
+                stsfile,
+                body.value("learningRate",              0.001f),
+                body.value("momentum",                  0.9f),
+                body.value("trainingTolerance",         0.1f),
+                body.value("trainingSuccessPercentage", 95.0f),
+                body.value("nudgeAmount",               0.0f),
+                hasHeader,
+                gtFirst,
+                categorical,
+                body.value("activationFunction",        0),
+                body.value("weightDecay",               0.0f),
+                body.value("dropoutRate",               0.0f),
+                body.value("useAdam",                   false),
+                body.value("adamBeta1",                 0.9f),
+                body.value("adamBeta2",                 0.999f),
+                body.value("adamEpsilon",               1e-8f),
+                static_cast<long>(body.value("trainingTimeout", 0)));
+
+        if (r.ccode != 0) {
+            std::lock_guard lock(m_networksMu);
+            m_networks.erase(netID);
+            return jsonResp(500, {{"ccode", r.ccode}, {"status", packetStatus(r)}});
+        }
+
+        json resp = {
+            {"ccode",  r.ccode},
+            {"status", packetStatus(r)},
+            {"netID",  netID},
+            {"server", host}
+        };
+        if (prep.ok() && (prep.removedFeats > 0 || prep.oversampled > 0 ||
+                          !prep.valFile.empty() || prep.pcaDim > 0))
+            resp["preprocess"] = prep.toJSON();
+
+        return jsonResp(200, resp);
+    } catch (const std::exception& e) {
+        std::lock_guard lock(m_networksMu);
+        m_networks.erase(netID);
+        return jsonResp(502, {{"error", e.what()}});
+    }
+}
+
+crow::response HttpServer::handleTest(const crow::request& req, const Tenant& tenant) {
+    json body;
+    try { body = json::parse(req.body); }
+    catch (...) { return jsonResp(400, {{"error", "invalid JSON body"}}); }
+
+    int netID = body.value("netID", 0);
+    if (netID <= 0)
+        return jsonResp(400, {{"error", "netID required (> 0)"}});
+
+    std::string host = selectServer();
+    if (host.empty())
+        return jsonResp(503, {{"error", "no nnsd servers available"}});
+
+    {
+        std::lock_guard lock(m_networksMu);
+        m_networks[netID].nnsdHost = host;
+    }
+    try {
+        auto c = makeClient(host);
+        Packet r = c->test(
+            netID,
+            tenantPath(tenant, body.value("infile",          "")),
+            tenantPath(tenant, body.value("mtxfile",         "")),
+            tenantPath(tenant, body.value("outfile",         "")),
+            tenantPath(tenant, body.value("failedfactsfile", "")),
+            body.value("testingTolerance",  0.1f),
+            body.value("inputFileHasHeader",false),
+            body.value("groundTruthFirst",  false),
+            body.value("categoricalOutput", false),
+            body.value("outputLabelFirst",  true));
+
+        if (r.ccode != 0) {
+            std::lock_guard lk(m_networksMu);
+            m_networks.erase(netID);
+            return jsonResp(500, {{"ccode", r.ccode}, {"status", packetStatus(r)}});
+        }
+        return jsonResp(200, {
+            {"ccode", r.ccode}, {"status", packetStatus(r)},
+            {"netID", netID},   {"server", host}
+        });
+    } catch (const std::exception& e) {
+        std::lock_guard lk(m_networksMu);
+        m_networks.erase(netID);
+        return jsonResp(502, {{"error", e.what()}});
+    }
+}
+
+crow::response HttpServer::handleAnalyze(const crow::request& req, const Tenant& tenant) {
+    json body;
+    try { body = json::parse(req.body); }
+    catch (...) { return jsonResp(400, {{"error", "invalid JSON body"}}); }
+
+    std::string infile = tenantPath(tenant, body.value("infile", ""));
+    if (infile.empty() || infile == "/") return jsonResp(400, {{"error", "infile required"}});
+
+    bool gtFirst    = body.value("groundTruthFirst",  false);
+    bool hasHeader  = body.value("inputFileHasHeader", false);
+    bool categorical = body.value("categoricalOutput", false);
+    int  nOut       = body.value("nOut", 1);
+    float threshold = body.value("conflictThreshold", 0.85f);
+
+    DatasetAnalyzer da;
+    if (!da.load(m_cfg.mountPoint, infile, gtFirst, hasHeader, categorical, nOut))
+        return jsonResp(400, {{"error", da.error()}});
+
+    auto info = da.analyze(threshold);
+    return jsonResp(200, info.toJSON());
+}
+
+crow::response HttpServer::handlePrepare(const crow::request& req, const Tenant& tenant) {
+    json body;
+    try { body = json::parse(req.body); }
+    catch (...) { return jsonResp(400, {{"error", "invalid JSON body"}}); }
+
+    std::string infile = tenantPath(tenant, body.value("infile", ""));
+    if (infile.empty() || infile == "/") return jsonResp(400, {{"error", "infile required"}});
+
+    bool gtFirst    = body.value("groundTruthFirst",   false);
+    bool hasHeader  = body.value("inputFileHasHeader", false);
+    bool categorical = body.value("categoricalOutput", false);
+    int  nOut       = body.value("nOut", 1);
+
+    PrepareOptions opts;
+    opts.rebalance              = body.value("rebalance",              false);
+    opts.removeConstantFeatures = body.value("removeConstantFeatures", false);
+    opts.pcaComponents          = body.value("pcaComponents",          0);
+    opts.valSplitFraction       = body.value("valSplitFraction",       0.0f);
+    opts.conflictThreshold      = body.value("conflictThreshold",      0.85f);
+    opts.seed                   = body.value("seed",                   42);
+
+    DatasetAnalyzer da;
+    if (!da.load(m_cfg.mountPoint, infile, gtFirst, hasHeader, categorical, nOut))
+        return jsonResp(400, {{"error", da.error()}});
+
+    auto result = da.prepare(m_cfg.mountPoint, infile, opts);
+    if (!result.ok())
+        return jsonResp(500, {{"error", result.error}});
+
+    return jsonResp(200, result.toJSON());
+}
+
+crow::response HttpServer::handleRun(const crow::request& req, const Tenant& tenant) {
+    json body;
+    try { body = json::parse(req.body); }
+    catch (...) { return jsonResp(400, {{"error", "invalid JSON body"}}); }
+
+    int netID = body.value("netID", 0);
+    if (netID <= 0)
+        return jsonResp(400, {{"error", "netID required (> 0)"}});
+
+    std::string host = selectServer();
+    if (host.empty())
+        return jsonResp(503, {{"error", "no nnsd servers available"}});
+
+    {
+        std::lock_guard lock(m_networksMu);
+        m_networks[netID].nnsdHost = host;
+    }
+    try {
+        auto c = makeClient(host);
+        Packet r = c->run(
+            netID,
+            tenantPath(tenant, body.value("infile",  "")),
+            tenantPath(tenant, body.value("mtxfile",  "")),
+            tenantPath(tenant, body.value("outfile",  "")),
+            body.value("inputFileHasHeader",false),
+            body.value("categoricalOutput", false),
+            body.value("outputLabelFirst",  true));
+
+        if (r.ccode != 0) {
+            std::lock_guard lk(m_networksMu);
+            m_networks.erase(netID);
+            return jsonResp(500, {{"ccode", r.ccode}, {"status", packetStatus(r)}});
+        }
+        return jsonResp(200, {
+            {"ccode", r.ccode}, {"status", packetStatus(r)},
+            {"netID", netID},   {"server", host}
+        });
+    } catch (const std::exception& e) {
+        std::lock_guard lk(m_networksMu);
+        m_networks.erase(netID);
+        return jsonResp(502, {{"error", e.what()}});
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Named-model handlers
+// ---------------------------------------------------------------------------
+
+crow::response HttpServer::handleModelTrain(const std::string& name,
+                                             const crow::request& req,
+                                             const Tenant& tenant) {
+    json body;
+    try { body = json::parse(req.body); }
+    catch (...) { return jsonResp(400, {{"error", "invalid JSON body"}}); }
+
+    const std::string infileRel = tenantPath(tenant, body.value("infile", ""));
+    if (infileRel.empty())
+        return jsonResp(400, {{"error", "infile required"}});
+
+    // Ensure model entry exists in registry.
+    ModelEntry m = m_models.ensure(name, tenant.id);
+    if (!m.tenantId.empty() && !tenant.isAdmin && m.tenantId != tenant.id)
+        return jsonResp(403, {{"error", "model belongs to another tenant"}});
+
+    bool gtFirst     = body.value("groundTruthFirst",   true);
+    bool hasHeader   = body.value("inputFileHasHeader", false);
+    bool categorical = body.value("categorical",        true);
+
+    // Auto-search mode: triggered when none of the key hyperparameter fields are
+    // present in the request body, or when "autoSearch": true is set explicitly.
+    bool autoSearch = body.value("autoSearch", false) ||
+                      (!body.contains("activationFunction") &&
+                       !body.contains("dropoutRate") &&
+                       !body.contains("trainingSuccessPercentage") &&
+                       !body.contains("neurons"));
+
+    if (autoSearch) {
+        // Reject if a search is already running for this model.
+        {
+            std::lock_guard lk(m_searchMu);
+            if (m_searchSessions.count(name))
+                return jsonResp(409, {{"error", "search already in progress for: " + name}});
+        }
+
+        std::string host = selectServer();
+        if (host.empty())
+            return jsonResp(503, {{"error", "no nnsd servers available"}});
+
+        const std::string absPath = m_cfg.mountPoint + infileRel;
+        DatasetStats stats = HyperSearch::analyzeFile(absPath, hasHeader, gtFirst, categorical);
+        if (stats.N == 0)
+            return jsonResp(400, {{"error", "training file is empty or unreadable"}});
+
+        int maxTrials = body.value("maxTrials", 10);
+        std::vector<TrialConfig> trials = HyperSearch::buildTrials(stats, body, maxTrials);
+        if (trials.empty())
+            return jsonResp(500, {{"error", "failed to build trial configurations"}});
+
+        // Ensure model entry has paths (may be first use).
+        m_models.update(name, [&](ModelEntry& e) {
+            e.categorical        = categorical;
+            e.groundTruthFirst   = gtFirst;
+            e.inputFileHasHeader = hasHeader;
+            if (e.neurons.empty())
+                e.neurons = trials[0].neurons;
+        });
+        m_models.save();
+        m = m_models.find(name);
+
+        int anchorNetID = m_nextNetID.fetch_add(1, std::memory_order_relaxed);
+
+        {
+            std::lock_guard lk(m_searchMu);
+            auto& sess             = m_searchSessions[name];
+            sess.modelName         = name;
+            sess.trials            = std::move(trials);
+            sess.nextTrial         = 0;
+            sess.completedTrials   = 0;
+            sess.bestScore         = -1e30f;
+            sess.bestIdx           = -1;
+            sess.finalMtxRel       = m_models.toRelPath(m.mtxFile);
+            {
+                std::string vf = body.value("validationFile", "");
+                sess.valFileRel = vf.empty() ? "" : tenantPath(tenant, vf);
+            }
+            sess.stsRel            = m_models.toRelPath(m.stsFile);
+            sess.infileRel         = infileRel;
+            sess.categorical       = categorical;
+            sess.groundTruthFirst  = gtFirst;
+            sess.hasHeader         = hasHeader;
+            sess.nnsdHost          = host;
+            sess.anchorNetID       = anchorNetID;
+        }
+
+        // Register anchor in m_networks as the stable WS subscription target.
+        {
+            std::lock_guard lk(m_networksMu);
+            auto& info       = m_networks[anchorNetID];
+            info.nnsdHost    = host;
+            info.categorical = categorical;
+            info.modelName   = name;
+        }
+
+        int numTrials = 0;
+        {
+            std::lock_guard lk(m_searchMu);
+            if (m_searchSessions.count(name))
+                numTrials = static_cast<int>(m_searchSessions.at(name).trials.size());
+        }
+
+        startSearchTrial(name);
+
+        return jsonResp(200, {
+            {"status",    "search started"},
+            {"searching", true},
+            {"trials",    numTrials},
+            {"netID",     anchorNetID},
+            {"model",     name},
+            {"rows",      stats.N},
+            {"features",  stats.F}
+        });
+    }
+
+    // ── Single-trial path (existing behaviour + activationFunction support) ───
+
+    // Auto-select neurons on first train.
+    if (m.neurons.empty()) {
+        int inputDim = ModelManager::detectInputDim(
+            m_cfg.mountPoint + infileRel, hasHeader, gtFirst);
+        if (inputDim <= 0)
+            return jsonResp(400, {{"error", "cannot read infile to detect input dimension"}});
+        m.neurons            = ModelManager::autoPyramid(inputDim);
+        m.categorical        = categorical;
+        m.groundTruthFirst   = gtFirst;
+        m.inputFileHasHeader = hasHeader;
+        m.dropoutRate        = body.value("dropoutRate",        0.0f);
+        m.activationFunction = body.value("activationFunction", ACTIVATION_SIGMOID);
+        m_models.update(name, [&](ModelEntry& e) {
+            e.neurons            = m.neurons;
+            e.categorical        = m.categorical;
+            e.groundTruthFirst   = m.groundTruthFirst;
+            e.inputFileHasHeader = m.inputFileHasHeader;
+            e.dropoutRate        = m.dropoutRate;
+            e.activationFunction = m.activationFunction;
+        });
+        m_models.save();
+    }
+
+    bool retrain = body.value("retrain", false) && m.trained;
+    std::string host = selectServer();
+    if (host.empty())
+        return jsonResp(503, {{"error", "no nnsd servers available"}});
+
+    int netID = m_nextNetID.fetch_add(1, std::memory_order_relaxed);
+    const std::string mtxRel = m_models.toRelPath(m.mtxFile);
+    const std::string stsRel = m_models.toRelPath(m.stsFile);
+
+    TrainingRun run;
+    run.startTime    = nowISO();
+    run.netID        = netID;
+    run.server       = host;
+    run.infile       = infileRel;
+    run.mtxfile      = mtxRel;
+    run.neurons      = m.neurons;
+    run.learningRate = 0.001f;
+    run.tenantId     = tenant.id;
+    int runID = addRun(run);
+
+    {
+        std::lock_guard lock(m_networksMu);
+        auto& info       = m_networks[netID];
+        info.nnsdHost    = host;
+        info.mtxfile     = mtxRel;
+        info.gtFirst     = m.groundTruthFirst;
+        info.hasHeader   = m.inputFileHasHeader;
+        info.categorical = m.categorical;
+        info.nOut        = m.neurons.empty() ? 1 : m.neurons.back();
+        info.runID       = runID;
+        info.tenantId    = tenant.id;
+        info.modelName   = name;
+    }
+
+    try {
+        auto c = makeClient(host);
+        long  timeout = static_cast<long>(body.value("timeout",                   0));
+        float tsp     = body.value("trainingSuccessPercentage",                   75.0f);
+        float wdecay  = body.value("weightDecay",                                 1e-4f);
+        float dropout = body.value("dropoutRate",                                 m.dropoutRate);
+        int   actFn   = body.contains("activationFunction")
+                            ? body["activationFunction"].get<int>()
+                            : m.activationFunction;
+        Packet r = retrain
+            ? c->retrain(netID, m.neurons, infileRel, mtxRel, "", stsRel,
+                         0.001f, 0.9f, 0.1f, tsp, 0.0f,
+                         m.inputFileHasHeader, m.groundTruthFirst, m.categorical,
+                         actFn, wdecay, dropout, true, 0.9f, 0.999f, 1e-8f, timeout)
+            : c->train(netID, m.neurons, infileRel, mtxRel, "", stsRel,
+                       0.001f, 0.9f, 0.1f, tsp, 0.0f,
+                       m.inputFileHasHeader, m.groundTruthFirst, m.categorical,
+                       actFn, wdecay, dropout, true, 0.9f, 0.999f, 1e-8f, timeout);
+
+        if (r.ccode != 0) {
+            std::lock_guard lk(m_networksMu);
+            m_networks.erase(netID);
+            return jsonResp(500, {{"ccode", r.ccode}, {"status", packetStatus(r)}});
+        }
+        return jsonResp(200, {
+            {"status",  packetStatus(r)},
+            {"netID",   netID},
+            {"server",  host},
+            {"model",   name},
+            {"neurons", m.neurons},
+            {"retrain", retrain}
+        });
+    } catch (const std::exception& e) {
+        std::lock_guard lk(m_networksMu);
+        m_networks.erase(netID);
+        return jsonResp(502, {{"error", e.what()}});
+    }
+}
+
+// ── Hyperparameter search helpers ─────────────────────────────────────────────
+
+void HttpServer::startSearchTrial(const std::string& modelName, int retryCount) {
+    // NETALREADYPROCESSINGERROR = 16: nnsd is busy with another network.
+    // When this happens we put the trial back and retry after a delay rather
+    // than immediately marking the trial as failed (which wastes all 10 slots).
+    static constexpr int  kNnsdBusyCcode  = 16;
+    static constexpr int  kMaxRetries     = 60;   // 60 × 10 s = 10-minute ceiling
+    static constexpr auto kRetryDelay     = std::chrono::seconds(10);
+    // Read the next pending trial from the session (under m_searchMu).
+    int          trialIdx = -1;
+    TrialConfig  trial;
+    int          anchorNetID = -1;
+    std::string  infileRel, nnsdHost, stsRel, finalMtxRel, valFileRel;
+    bool         categorical = true, gtFirst = true, hasHeader = false;
+    int          totalTrials = 0;
+
+    {
+        std::lock_guard lk(m_searchMu);
+        auto it = m_searchSessions.find(modelName);
+        if (it == m_searchSessions.end()) return;
+        auto& sess = it->second;
+        if (sess.nextTrial >= static_cast<int>(sess.trials.size())) return;
+        trialIdx     = sess.nextTrial++;
+        trial        = sess.trials[trialIdx];
+        anchorNetID  = sess.anchorNetID;
+        infileRel    = sess.infileRel;
+        nnsdHost     = sess.nnsdHost;
+        stsRel       = sess.stsRel;
+        finalMtxRel  = sess.finalMtxRel;
+        valFileRel   = sess.valFileRel;
+        categorical  = sess.categorical;
+        gtFirst      = sess.groundTruthFirst;
+        hasHeader    = sess.hasHeader;
+        totalTrials  = static_cast<int>(sess.trials.size());
+    }
+
+    // Derive the nnsd-relative path for this trial's matrix file.
+    // finalMtxRel looks like "/models/name.mtx"; strip the extension to build the temp name.
+    std::string base = finalMtxRel;
+    auto dot = base.rfind('.');
+    if (dot != std::string::npos) base = base.substr(0, dot);
+    std::string trialMtxRel = base + "_search_" + std::to_string(trialIdx) + ".mtx";
+
+    int trialNetID = m_nextNetID.fetch_add(1, std::memory_order_relaxed);
+
+    {
+        std::lock_guard lk(m_networksMu);
+        auto& info           = m_networks[trialNetID];
+        info.nnsdHost        = nnsdHost;
+        info.mtxfile         = trialMtxRel;
+        info.gtFirst         = gtFirst;
+        info.hasHeader       = hasHeader;
+        info.categorical     = categorical;
+        info.valFile         = valFileRel.empty() ? "" : m_cfg.mountPoint + valFileRel;
+        info.searchModelName = modelName;
+        info.searchAnchorID  = anchorNetID;
+        info.searchTrialIdx  = trialIdx;
+    }
+
+    broadcastJSON(anchorNetID, {
+        {"type",       "searchTrialStart"},
+        {"netID",      anchorNetID},
+        {"trialNetID", trialNetID},
+        {"trial",      trialIdx},
+        {"total",      totalTrials},
+        {"label",      trial.label},
+        {"activation", trial.activationFunction},
+        {"dropout",    trial.dropoutRate},
+        {"target",     trial.trainingSuccessPercentage},
+        {"neurons",    trial.neurons}
+    });
+
+    try {
+        auto c = makeClient(nnsdHost);
+        Packet ack = c->train(
+            trialNetID, trial.neurons, infileRel, trialMtxRel, "", stsRel,
+            0.001f, 0.9f, 0.1f, trial.trainingSuccessPercentage, 0.0f,
+            hasHeader, gtFirst, categorical,
+            trial.activationFunction, trial.weightDecay, trial.dropoutRate,
+            true, 0.9f, 0.999f, 1e-8f, trial.timeout);
+
+        if (ack.ccode != 0) {
+            logLine("search", modelName + " trial " + std::to_string(trialIdx) +
+                    " rejected ccode=" + std::to_string(ack.ccode));
+            {
+                std::lock_guard lk(m_networksMu);
+                m_networks.erase(trialNetID);
+            }
+
+            if (ack.ccode == kNnsdBusyCcode && retryCount < kMaxRetries) {
+                // nnsd is busy — put the trial back and retry after a delay.
+                {
+                    std::lock_guard lk(m_searchMu);
+                    auto it = m_searchSessions.find(modelName);
+                    if (it != m_searchSessions.end())
+                        it->second.nextTrial = trialIdx;  // rewind
+                }
+                logLine("search", modelName + " trial " + std::to_string(trialIdx) +
+                        " nnsd busy, retry in 10s (attempt " +
+                        std::to_string(retryCount + 1) + "/" + std::to_string(kMaxRetries) + ")");
+                std::thread([this, modelName, retryCount]() {
+                    std::this_thread::sleep_for(kRetryDelay);
+                    // Check session still exists before retrying.
+                    {
+                        std::lock_guard lk(m_searchMu);
+                        if (!m_searchSessions.count(modelName)) return;
+                    }
+                    startSearchTrial(modelName, retryCount + 1);
+                }).detach();
+            } else {
+                Packet fake;
+                advanceSearch(modelName, trialIdx, fake, false);
+            }
+        }
+    } catch (const std::exception& e) {
+        logLine("search", modelName + " trial " + std::to_string(trialIdx) +
+                " exception: " + e.what());
+        {
+            std::lock_guard lk(m_networksMu);
+            m_networks.erase(trialNetID);
+        }
+        Packet fake;
+        advanceSearch(modelName, trialIdx, fake, false);
+    }
+}
+
+void HttpServer::advanceSearch(const std::string& modelName, int trialIdx,
+                                const Packet& p, bool success) {
+    int   anchorNetID  = -1;
+    bool  allDone      = false;
+    bool  isBest       = false;
+    int   bestIdx      = -1;
+    float bestScore    = -1e30f;
+    int   totalTrials  = 0;
+    bool  categorical  = true;
+    std::string finalMtxRel;
+
+    {
+        std::lock_guard lk(m_searchMu);
+        auto it = m_searchSessions.find(modelName);
+        if (it == m_searchSessions.end()) return;
+        auto& sess    = it->second;
+        anchorNetID   = sess.anchorNetID;
+        categorical   = sess.categorical;
+        finalMtxRel   = sess.finalMtxRel;
+        totalTrials   = static_cast<int>(sess.trials.size());
+
+        if (success) {
+            float score = categorical ? p.percentFactsCorrect : -p.meanSumSquaredError;
+            if (score > sess.bestScore) {
+                sess.bestScore = score;
+                sess.bestIdx   = trialIdx;
+                isBest         = true;
+            }
+        }
+        sess.completedTrials++;
+        allDone   = (sess.completedTrials >= totalTrials);
+        bestIdx   = sess.bestIdx;
+        bestScore = sess.bestScore;
+    }
+
+    // Broadcast progress (outside mutex).
+    float displayScore = success ? p.percentFactsCorrect : 0.0f;
+    broadcastJSON(anchorNetID, {
+        {"type",      "searchProgress"},
+        {"netID",     anchorNetID},
+        {"trial",     trialIdx},
+        {"total",     totalTrials},
+        {"success",   success},
+        {"score",     displayScore},
+        {"bestTrial", bestIdx},
+        {"bestScore", bestScore > -1e29f ? (categorical ? bestScore : -bestScore) : 0.0f}
+    });
+
+    // If this trial produced the best result so far, save its matrix file.
+    if (isBest) {
+        std::string base = m_cfg.mountPoint + finalMtxRel;
+        auto dot = base.rfind('.');
+        if (dot != std::string::npos) base = base.substr(0, dot);
+        std::string trialMtxAbs = base + "_search_" + std::to_string(trialIdx) + ".mtx";
+        std::string bestMtxAbs  = base + "_search_best.mtx";
+        try {
+            std::filesystem::copy_file(trialMtxAbs, bestMtxAbs,
+                std::filesystem::copy_options::overwrite_existing);
+        } catch (const std::exception& e) {
+            logLine("search", "copy best failed: " + std::string(e.what()));
+        }
+    }
+
+    if (allDone)
+        finalizeSearch(modelName);
+    else
+        startSearchTrial(modelName);
+}
+
+void HttpServer::finalizeSearch(const std::string& modelName) {
+    int                      anchorNetID = -1;
+    int                      bestIdx     = -1;
+    float                    bestScore   = -1e30f;
+    std::vector<TrialConfig> trials;
+    std::string              finalMtxRel;
+    bool                     categorical = true;
+
+    {
+        std::lock_guard lk(m_searchMu);
+        auto it = m_searchSessions.find(modelName);
+        if (it == m_searchSessions.end()) return;
+        auto& sess  = it->second;
+        anchorNetID = sess.anchorNetID;
+        bestIdx     = sess.bestIdx;
+        bestScore   = sess.bestScore;
+        finalMtxRel = sess.finalMtxRel;
+        trials      = sess.trials;
+        categorical = sess.categorical;
+    }
+
+    std::string finalMtxAbs = m_cfg.mountPoint + finalMtxRel;
+    std::string base = finalMtxAbs;
+    auto dot = base.rfind('.');
+    if (dot != std::string::npos) base = base.substr(0, dot);
+    std::string bestMtxAbs = base + "_search_best.mtx";
+
+    // Install the best trial's model file.
+    if (bestIdx >= 0) {
+        try {
+            std::filesystem::copy_file(bestMtxAbs, finalMtxAbs,
+                std::filesystem::copy_options::overwrite_existing);
+            std::filesystem::remove(bestMtxAbs);
+        } catch (const std::exception& e) {
+            logLine("search", "install best model failed: " + std::string(e.what()));
+        }
+    }
+
+    // Clean up per-trial temp files.
+    for (int i = 0; i < static_cast<int>(trials.size()); i++) {
+        std::string p = base + "_search_" + std::to_string(i) + ".mtx";
+        std::filesystem::remove(p);
+    }
+
+    // Update the model registry with the best trial's hyperparameters.
+    if (bestIdx >= 0) {
+        const auto& bt = trials[bestIdx];
+        m_models.update(modelName, [&](ModelEntry& me) {
+            me.neurons              = bt.neurons;
+            me.dropoutRate          = bt.dropoutRate;
+            me.activationFunction   = bt.activationFunction;
+            me.trained              = true;
+            me.lastAccuracy         = categorical ? bestScore : -bestScore;  // MSE for regression
+            me.lastTrainDate        = nowISO();
+        });
+        m_models.save();
+    }
+
+    // Broadcast completion.
+    json doneMsg = {{"type", "searchComplete"}, {"netID", anchorNetID},
+                    {"bestTrial", bestIdx}, {"trials", static_cast<int>(trials.size())}};
+    if (bestIdx >= 0) {
+        const auto& bt = trials[bestIdx];
+        doneMsg["bestScore"]      = categorical ? bestScore : -bestScore;
+        doneMsg["bestNeurons"]    = bt.neurons;
+        doneMsg["bestDropout"]    = bt.dropoutRate;
+        doneMsg["bestActivation"] = bt.activationFunction;
+        doneMsg["bestTarget"]     = bt.trainingSuccessPercentage;
+    } else {
+        doneMsg["error"] = "all trials failed";
+    }
+    broadcastJSON(anchorNetID, doneMsg);
+
+    // Cleanup anchor entry and session.
+    {
+        std::lock_guard lk(m_networksMu);
+        m_networks.erase(anchorNetID);
+    }
+    {
+        std::lock_guard lk(m_searchMu);
+        m_searchSessions.erase(modelName);
+    }
+}
+
+crow::response HttpServer::handleModelPredict(const std::string& name,
+                                               const crow::request& req,
+                                               const Tenant& tenant) {
+    json body;
+    try { body = json::parse(req.body); }
+    catch (...) { return jsonResp(400, {{"error", "invalid JSON body"}}); }
+
+    ModelEntry m = m_models.find(name);
+    if (m.name.empty())
+        return jsonResp(404, {{"error", "model not found: " + name}});
+    if (!tenant.isAdmin && !m.tenantId.empty() && m.tenantId != tenant.id)
+        return jsonResp(403, {{"error", "model belongs to another tenant"}});
+    if (!m.trained)
+        return jsonResp(409, {{"error", "model not yet trained: " + name}});
+
+    if (!body.contains("rows") || !body["rows"].is_array())
+        return jsonResp(400, {{"error", "rows array required"}});
+    const auto& rows = body["rows"];
+    if (rows.empty())
+        return jsonResp(400, {{"error", "rows array is empty"}});
+
+    const int inferID = m.inferenceNetID;
+    {
+        std::lock_guard lk(m_networksMu);
+        if (m_networks.count(inferID))
+            return jsonResp(503, {{"error", "inference already in progress for this model"}});
+        m_networks[inferID].categorical = m.categorical;
+        m_networks[inferID].tenantId    = tenant.id;
+    }
+
+    {
+        std::ofstream f(m.predInFile);
+        if (!f) {
+            std::lock_guard lk(m_networksMu);
+            m_networks.erase(inferID);
+            return jsonResp(500, {{"error", "cannot write predict input file"}});
+        }
+        for (const auto& row : rows) {
+            bool first = true;
+            for (const auto& v : row) {
+                if (!first) f << ',';
+                f << v.template get<double>();
+                first = false;
+            }
+            f << '\n';
+        }
+    }
+
+    std::string host = selectServer();
+    if (host.empty()) {
+        std::lock_guard lk(m_networksMu);
+        m_networks.erase(inferID);
+        return jsonResp(503, {{"error", "no nnsd servers available"}});
+    }
+    { std::lock_guard lk(m_networksMu); m_networks[inferID].nnsdHost = host; }
+
+    auto waiter = std::make_shared<RunWaiter>();
+    { std::lock_guard lk(m_runWaitersMu); m_runWaiters[inferID] = waiter; }
+
+    try {
+        auto c = makeClient(host);
+        // Run non-categorical so nnsd writes raw float outputs instead of integer classes.
+        // We compute class and score ourselves from the raw value.
+        Packet r = c->run(inferID,
+            m_models.toRelPath(m.predInFile),
+            m_models.toRelPath(m.mtxFile),
+            m_models.toRelPath(m.predOutFile),
+            false, false, false);
+
+        if (r.ccode != 0) {
+            { std::lock_guard lk(m_runWaitersMu); m_runWaiters.erase(inferID); }
+            std::lock_guard lk(m_networksMu);
+            m_networks.erase(inferID);
+            return jsonResp(500, {{"ccode", r.ccode}, {"status", packetStatus(r)}});
+        }
+    } catch (const std::exception& e) {
+        { std::lock_guard lk(m_runWaitersMu); m_runWaiters.erase(inferID); }
+        std::lock_guard lk(m_networksMu);
+        m_networks.erase(inferID);
+        return jsonResp(502, {{"error", e.what()}});
+    }
+
+    {
+        std::unique_lock lk(waiter->mu);
+        bool done = waiter->cv.wait_for(lk, std::chrono::seconds(60),
+                                         [&]{ return waiter->done; });
+        { std::lock_guard nlk(m_networksMu); m_networks.erase(inferID); }
+        if (!done)    return jsonResp(504, {{"error", "inference timed out"}});
+        if (!waiter->success) return jsonResp(500, {{"error", "nnsd inference failed"}});
+    }
+
+    json predictions = json::array();
+    {
+        std::ifstream f(m.predOutFile);
+        if (!f)
+            return jsonResp(500, {{"error", "cannot read predict output file"}});
+        const int nOut = m.neurons.empty() ? 1 : m.neurons.back();
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.empty()) continue;
+            // Non-categorical format: feat0,...,featN,out0[,out1,...] — raw outputs are last.
+            // For nOut=1: one-hot encoding means raw>=0.5 → class 0 (inactive).
+            // Activity score = 1 - raw  (high score = more likely active/toxic).
+            try {
+                if (nOut == 1) {
+                    auto lastComma = line.rfind(',');
+                    std::string rawStr = (lastComma == std::string::npos)
+                                        ? line : line.substr(lastComma + 1);
+                    float raw = std::stof(rawStr);
+                    if (!m.categorical) {
+                        // Regression: return de-scaled value directly
+                        predictions.push_back({{"value", std::round(raw * 10000.0f) / 10000.0f}});
+                    } else {
+                        // Classification: one-hot encoding means raw>=0.5 → class 0 (inactive)
+                        int   cls   = (raw >= 0.5f) ? 0 : 1;
+                        float score = 1.0f - raw;
+                        predictions.push_back({{"class", cls}, {"score", std::round(score * 1000.0f) / 1000.0f}});
+                    }
+                } else {
+                    // Multi-output: find argmax over the last nOut comma-separated fields.
+                    std::vector<float> vals;
+                    std::istringstream ss(line);
+                    std::string tok;
+                    while (std::getline(ss, tok, ',')) {
+                        try { vals.push_back(std::stof(tok)); } catch (...) {}
+                    }
+                    int cls = 0;
+                    for (int i = (int)vals.size() - nOut + 1; i < (int)vals.size(); ++i)
+                        if (vals[i] > vals[(int)vals.size() - nOut + cls]) cls = i - ((int)vals.size() - nOut);
+                    predictions.push_back({{"class", cls}, {"score", vals.empty() ? 0.0f : vals.back()}});
+                }
+            } catch (...) {}
+        }
+    }
+    return jsonResp(200, {{"predictions", predictions}, {"model", name}});
+}
+
+crow::response HttpServer::handleModelHistory(const std::string& name,
+                                               const Tenant& tenant) {
+    ModelEntry m = m_models.find(name);
+    if (m.name.empty())
+        return jsonResp(404, {{"error", "model not found: " + name}});
+    if (!tenant.isAdmin && !m.tenantId.empty() && m.tenantId != tenant.id)
+        return jsonResp(403, {{"error", "model belongs to another tenant"}});
+
+    json arr = json::array();
+    std::ifstream f(m.stsFile);
+    if (!f.is_open()) return jsonResp(200, arr);
+
+    auto unquote = [](std::string s) {
+        if (s.size() >= 2 && s.front() == '"' && s.back() == '"')
+            s = s.substr(1, s.size() - 2);
+        return s;
+    };
+
+    std::string line;
+    bool firstLine = true;
+    while (std::getline(f, line)) {
+        if (firstLine) { firstLine = false; continue; }
+        if (line.empty()) continue;
+        std::istringstream ss(line);
+        std::string date, time, filePass, passFail, sse, pct;
+        std::getline(ss, date,     ',');
+        std::getline(ss, time,     ',');
+        std::getline(ss, filePass, ',');
+        std::getline(ss, passFail, ',');
+        std::getline(ss, sse,      ',');
+        std::getline(ss, pct,      ',');
+        try {
+            arr.push_back({
+                {"date",     unquote(date)},
+                {"time",     unquote(time)},
+                {"pass",     std::stoi(filePass)},
+                {"result",   unquote(passFail)},
+                {"sse",      std::stof(sse)},
+                {"accuracy", std::stof(pct)},
+            });
+        } catch (...) {}
+    }
+    return jsonResp(200, arr);
+}

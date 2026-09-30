@@ -1,0 +1,40 @@
+Summary: what to change in priority order
+
+  ┌──────────┬────────────────────────────┬─────────────────────────────────┐
+  │ Priority │            What            │              Where              │
+  ├──────────┼────────────────────────────┼─────────────────────────────────┤
+  │ 1        │ API key authentication on  │ HttpServer.cpp + new            │
+  │          │ all routes                 │ TenantManager                   │
+  ├──────────┼────────────────────────────┼─────────────────────────────────┤
+  │ 2        │ Server registry (dynamic,  │ New ServerRegistry class,       │
+  │          │ not static config)         │ replace m_cfg.serverHosts       │
+  ├──────────┼────────────────────────────┼─────────────────────────────────┤
+  │          │ Tenant-scoped netID        │                                 │
+  │ 3        │ allocation + ownership     │ HttpServer.h/.cpp               │
+  │          │ enforcement                │                                 │
+  ├──────────┼────────────────────────────┼─────────────────────────────────┤
+  │          │ Tenant-namespaced file     │ DatasetAnalyzer,                │
+  │ 4        │ paths with traversal       │ handleTrainOrRetrain, new       │
+  │          │ prevention                 │ path-sanitizer                  │
+  ├──────────┼────────────────────────────┼─────────────────────────────────┤
+  │          │ StateBackend interface     │                                 │
+  │ 5        │ (in-mem impl now, Redis    │ New StateBackend.h abstraction  │
+  │          │ impl later)                │                                 │
+  ├──────────┼────────────────────────────┼─────────────────────────────────┤
+  │          │ Environment variable       │ Config.h reads                  │
+  │ 6        │ config (for cloud-native   │ NNSD_SERVER_HOSTS,              │
+  │          │ deployment)                │ NNSD_MOUNT_POINT, etc.          │
+  ├──────────┼────────────────────────────┼─────────────────────────────────┤
+  │          │ nnsd_client becomes        │                                 │
+  │ 7        │ API-only; index.html is    │ Cosmetic/deployment concern     │
+  │          │ dev tool                   │                                 │
+  ├──────────┼────────────────────────────┼─────────────────────────────────┤
+  │          │ Per-GPU awareness in       │ serverScore() — COEF packet     │
+  │ 8        │ server scoring             │ already returns per-server GPU  │
+  │          │                            │ data                            │
+  ├──────────┼────────────────────────────┼─────────────────────────────────┤
+  │          │                            │ Either in nnsd_client (via Crow │
+  │ 9        │ TLS termination            │  TLS) or via a reverse proxy    │
+  │          │                            │ (nginx/ALB)                     │
+  └──────────┴────────────────────────────┴─────────────────────────────────┘
+
