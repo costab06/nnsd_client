@@ -1,0 +1,775 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "NNSD registered named-model application API",
+    "version": "0012c3",
+    "description": "Registered application subset. See application-api.md for conditional constraints, asynchronous completion and budget limitations."
+  },
+  "servers": [
+    {
+      "url": "/api"
+    }
+  ],
+  "security": [
+    {
+      "bearerAuth": []
+    },
+    {}
+  ],
+  "paths": {
+    "/models": {
+      "get": {
+        "summary": "List visible models",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Model"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; error, issues, or engine status fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/models/{name}": {
+      "get": {
+        "summary": "Read model",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Model"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; error, issues, or engine status fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Remove model (administrator only)",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "status",
+                    "name"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; error, issues, or engine status fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      },
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          }
+        }
+      ]
+    },
+    "/models/{name}/problem": {
+      "put": {
+        "summary": "Register immutable problem",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Model"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; error, issues, or engine status fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Registered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Model"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BusinessProblem"
+              }
+            }
+          }
+        }
+      },
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          }
+        }
+      ]
+    },
+    "/models/{name}/train": {
+      "post": {
+        "summary": "Dispatch fresh training, search or continuation (asynchronous)",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string"
+                    },
+                    "netID": {
+                      "type": "integer"
+                    },
+                    "model": {
+                      "type": "string"
+                    },
+                    "server": {
+                      "type": "string"
+                    },
+                    "neurons": {
+                      "type": "array",
+                      "items": {
+                        "type": "integer"
+                      }
+                    },
+                    "continueTraining": {
+                      "type": "boolean"
+                    },
+                    "searching": {
+                      "type": "boolean"
+                    },
+                    "trials": {
+                      "type": "integer"
+                    },
+                    "rows": {
+                      "type": "integer"
+                    },
+                    "features": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "status",
+                    "netID",
+                    "model"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; error, issues, or engine status fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "continueTraining": {
+                    "type": "boolean"
+                  },
+                  "autoSearch": {
+                    "type": "boolean"
+                  },
+                  "neurons": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  },
+                  "maxTrials": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "maxEpochs": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "timeout": {
+                    "type": "integer"
+                  },
+                  "timeoutTotal": {
+                    "type": "integer"
+                  },
+                  "activationFunction": {
+                    "type": "integer"
+                  },
+                  "dropoutRate": {
+                    "type": "number"
+                  },
+                  "weightDecay": {
+                    "type": "number"
+                  },
+                  "confidenceThreshold": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  }
+                },
+                "required": []
+              }
+            }
+          }
+        }
+      },
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          }
+        }
+      ]
+    },
+    "/models/{name}/test": {
+      "post": {
+        "summary": "Evaluate registered independent testing population",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "model": {
+                      "type": "string"
+                    },
+                    "task": {
+                      "type": "string"
+                    },
+                    "population": {
+                      "const": "testing"
+                    },
+                    "rows": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "percentFactsCorrect": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 100
+                    },
+                    "minimumCorrectPercentage": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 100
+                    },
+                    "passed": {
+                      "type": "boolean"
+                    },
+                    "meanObjectiveLoss": {
+                      "type": "number"
+                    },
+                    "mae": {
+                      "type": "number"
+                    },
+                    "rmse": {
+                      "type": "number"
+                    },
+                    "absoluteOutputTolerances": {
+                      "type": "array",
+                      "items": {
+                        "type": "number"
+                      }
+                    }
+                  },
+                  "required": [
+                    "model",
+                    "task",
+                    "population",
+                    "rows",
+                    "percentFactsCorrect",
+                    "minimumCorrectPercentage",
+                    "passed",
+                    "meanObjectiveLoss"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; error, issues, or engine status fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "maxProperties": 0
+              }
+            }
+          }
+        }
+      },
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          }
+        }
+      ]
+    },
+    "/models/{name}/predict": {
+      "post": {
+        "summary": "Predict numeric input rows in order",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "model": {
+                      "type": "string"
+                    },
+                    "predictions": {
+                      "type": "array",
+                      "items": {
+                        "oneOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "class": {
+                                "type": "integer"
+                              }
+                            },
+                            "required": [
+                              "class"
+                            ]
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "value": {
+                                "type": "number"
+                              }
+                            },
+                            "required": [
+                              "value"
+                            ]
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "values": {
+                                "type": "array",
+                                "items": {
+                                  "type": "number"
+                                }
+                              }
+                            },
+                            "required": [
+                              "values"
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "model",
+                    "predictions"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; error, issues, or engine status fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "rows": {
+                    "type": "array",
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "number"
+                      }
+                    }
+                  }
+                },
+                "required": [
+                  "rows"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          }
+        }
+      ]
+    },
+    "/models/{name}/history": {
+      "get": {
+        "summary": "Read training statistics",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "date": {
+                        "type": "string"
+                      },
+                      "time": {
+                        "type": "string"
+                      },
+                      "pass": {
+                        "type": "integer"
+                      },
+                      "result": {
+                        "type": "string"
+                      },
+                      "sse": {
+                        "type": "number"
+                      },
+                      "accuracy": {
+                        "type": "number"
+                      }
+                    },
+                    "required": []
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; error, issues, or engine status fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      },
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          }
+        }
+      ]
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    },
+    "schemas": {
+      "BusinessProblem": {
+        "type": "object",
+        "properties": {
+          "task": {
+            "type": "string",
+            "enum": [
+              "regression",
+              "binary",
+              "multiclass"
+            ]
+          },
+          "datasets": {
+            "type": "object",
+            "properties": {
+              "training": {
+                "type": "string"
+              },
+              "validation": {
+                "type": "string"
+              },
+              "testing": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "training",
+              "validation",
+              "testing"
+            ]
+          },
+          "schema": {
+            "type": "object",
+            "properties": {
+              "inputNames": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "targetNames": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "classNames": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "hasHeader": {
+                "type": "boolean"
+              },
+              "targetPosition": {
+                "enum": [
+                  "first",
+                  "last"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "inputNames",
+              "targetNames"
+            ]
+          },
+          "success": {
+            "type": "object",
+            "properties": {
+              "minimumCorrectPercentage": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100
+              },
+              "absoluteOutputTolerances": {
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "minimum": 0
+                }
+              }
+            },
+            "required": [
+              "minimumCorrectPercentage"
+            ]
+          },
+          "budget": {
+            "type": "object",
+            "properties": {
+              "maximumCandidates": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "maximumConcurrentCandidates": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "maximumElapsedSeconds": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "maximumServerSeconds": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            },
+            "required": [
+              "maximumCandidates",
+              "maximumConcurrentCandidates",
+              "maximumElapsedSeconds",
+              "maximumServerSeconds"
+            ]
+          }
+        },
+        "required": [
+          "task",
+          "datasets",
+          "schema",
+          "success",
+          "budget"
+        ]
+      },
+      "Model": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "trained": {
+            "type": "boolean"
+          },
+          "categorical": {
+            "type": "boolean"
+          },
+          "problem": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BusinessProblem"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "neurons": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "inputDim": {
+            "type": "integer"
+          },
+          "lastAccuracy": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "lastTrainDate": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "trained",
+          "categorical",
+          "problem",
+          "neurons"
+        ]
+      }
+    }
+  }
+}

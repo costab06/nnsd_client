@@ -1,0 +1,17 @@
+# Normalize project text files to Unix line endings.
+* text=auto eol=lf
+
+# Preserve bundled third-party sources.
+src/lib/** -text -whitespace
+
+# Preserve CSV test data exactly.
+*.csv -text -whitespace
+
+# Preserve binary files.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.pdf binary
+*.gz binary
+*.zip binary
+*.odt binary
